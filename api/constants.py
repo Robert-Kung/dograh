@@ -57,6 +57,8 @@ MPS_API_URL = os.getenv("MPS_API_URL", "https://services.dograh.com")
 DOGRAH_DEVOPS_SECRET = os.getenv("DOGRAH_DEVOPS_SECRET") or None
 # ccp W4c: call-records endpoints only (queue holds it; never the devops secret).
 DOGRAH_CALL_RECORDS_SECRET = os.getenv("DOGRAH_CALL_RECORDS_SECRET") or None
+# mt-s1-tenant-settings: per-tenant settings endpoints only (queue holds it).
+DOGRAH_TENANT_SETTINGS_SECRET = os.getenv("DOGRAH_TENANT_SETTINGS_SECRET") or None
 
 # Built-in ticket MCP server (S-L4-SCREENPOP). Off by default: when unset,
 # the ticket tools are not registered on the MCP surface at all.

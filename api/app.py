@@ -131,6 +131,17 @@ async def lifespan(app: FastAPI):
 
         validate_recording_config()
 
+        # mt-s1-tenant-settings D4/D6: scan stored per-tenant settings (alerts
+        # only — one tenant's row MUST NOT block boot) and keep the CCP tenant
+        # count in memory for calls whose organization cannot be resolved.
+        from api.services.ccp.tenant_settings import (
+            scan_tenant_rows,
+            start_tenant_count_refresher,
+        )
+
+        await scan_tenant_rows()
+        tenant_counter = start_tenant_count_refresher()
+
         # livekit-event-wiring: hand callers left in an agent-less cs- room by
         # a lost dispatch webhook to the safetynet (startup + every 30 s).
         from api.services.pipecat.livekit_safetynet import start_reconciler
@@ -141,6 +152,7 @@ async def lifespan(app: FastAPI):
 
         if reconciler is not None:
             reconciler.cancel()
+        tenant_counter.cancel()
 
         # Shutdown sequence - this runs when FastAPI is shutting down
         logger.info("Starting graceful shutdown...")

@@ -195,6 +195,22 @@ def _premium_rate(destination: str) -> bool:
     return any(c.startswith(PREMIUM_RATE_PREFIXES) for c in candidates)
 
 
+def destination_problem(value: str) -> str | None:
+    """Shape then premium-rate check for an auto-REFER target; None == usable.
+
+    Returns ``"shape"`` (not ``tel:+E164``/``sip:user@host``) or ``"premium"``
+    (matches ``PREMIUM_RATE_PREFIXES``). The boot validators for the safetynet
+    fallback queue and the overflow target and the write-time tenant settings
+    validator (mt-s1-tenant-settings 2.3) all call this one function, so the
+    two enforcement points cannot drift. Returns a code, never the value.
+    """
+    if not valid_destination(value):
+        return "shape"
+    if _premium_rate(value):
+        return "premium"
+    return None
+
+
 def validate_capacity_config() -> None:
     """Fail loudly at startup on malformed capacity config (security F8).
 
@@ -233,7 +249,7 @@ def validate_capacity_config() -> None:
             )
 
     explicit = (os.environ.get("CAPACITY_OVERFLOW_TRANSFER_TO") or "").strip()
-    if explicit and not valid_destination(explicit):
+    if explicit and destination_problem(explicit) == "shape":
         raise RuntimeError(
             f"CAPACITY_OVERFLOW_TRANSFER_TO {explicit!r} is not tel:+E164 or "
             "sip:user@host"

@@ -1431,6 +1431,9 @@ class RecordingRetentionAuditModel(Base):
     # "audio" | "transcript" (ccp W4c). NULL on rows written before the split —
     # read those by their object key prefix.
     scope = Column(String, nullable=True)
+    # Organization whose retention setting deleted the objects
+    # (mt-s1-tenant-settings). NULL on rows written before per-tenant retention.
+    organization_id = Column(Integer, nullable=True)
 
 
 class CcpCallMetaModel(Base):

@@ -59,6 +59,15 @@ IMMEDIATE_EVENTS = {
     # validation and every engine-free exit is back to an unexplained hangup.
     "answer.failed",
     "answer.disabled",
+    # mt-s1-tenant-settings: a stored tenant row fails validation (boot scan
+    # and read time), the first tenant id is unset/not a tenant (nobody gets
+    # the env defaults), settings could not be loaded, or a call's
+    # organization could not be resolved at all (closing prompt + BYE). The
+    # first three re-derive per call: once per process per text.
+    "tenant_settings.invalid",
+    "tenant_settings.first_tenant_unset",
+    "tenant_settings.load_failed",
+    "tenant_settings.unresolved",
 }
 
 # (event, stage) pairs that stay log-only although the event is immediate:
@@ -71,7 +80,12 @@ IMMEDIATE_EXEMPT = {("answer.failed", "caller_left")}
 # texts, so both still page once; a *new* problem pages again; the same
 # problem does not storm. A process restart (the only thing that changes the
 # mounts) resets the set naturally.
-IMMEDIATE_ONCE_PER_PROCESS = {"transfer.deploy_config_unverified"}
+IMMEDIATE_ONCE_PER_PROCESS = {
+    "transfer.deploy_config_unverified",
+    "tenant_settings.invalid",
+    "tenant_settings.first_tenant_unset",
+    "tenant_settings.load_failed",
+}
 _sent_once: set[str] = set()
 
 

@@ -32,6 +32,15 @@ ORG_SCOPED: dict[str, tuple[str, ...]] = {
     "GET /api/v1/internal/usage-report": (
         "tests/tenant_isolation/test_ccp_tenant_scope.py::test_usage_report_counts_own_organization",
     ),
+    "GET /api/v1/internal/ccp/tenants/{organization_id}/settings": (
+        "tests/tenant_isolation/test_tenant_settings_isolation.py::test_tenant_a_cannot_read_b_settings",
+    ),
+    "PUT /api/v1/internal/ccp/tenants/{organization_id}/settings/{key}": (
+        "tests/tenant_isolation/test_tenant_settings_isolation.py::test_tenant_a_cannot_write_or_delete_b_settings",
+    ),
+    "DELETE /api/v1/internal/ccp/tenants/{organization_id}/settings/{key}": (
+        "tests/tenant_isolation/test_tenant_settings_isolation.py::test_tenant_a_cannot_write_or_delete_b_settings",
+    ),
     "GET /api/v1/s3/file-metadata": (
         "tests/tenant_isolation/test_s3_file_metadata.py::test_other_org_run_metadata_is_denied",
         "tests/tenant_isolation/test_s3_file_metadata.py::test_voicemail_metadata_is_superuser_only",

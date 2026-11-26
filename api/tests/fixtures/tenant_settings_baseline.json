@@ -1,0 +1,34 @@
+{
+  "_about": "mt-s1-tenant-settings 1.2 單租戶基準（AC1 對照）。開發機只有第一號租戶（organization 1）、未寫任何 CCP_ 鍵時，六項設定今日的生效值。取自 2026-11-26 運行中的 dograh-api-1／platform-queue-1（以各自的讀取函式求值）。憑證不存原文。",
+  "first_tenant_organization_id": 1,
+  "settings": {
+    "CCP_TRANSFER_CONFIG": {
+      "destination": "tel:+886287654321",
+      "queueHealthUrl": "http://queue:8080/internal/health",
+      "queueHealthTokenConfigured": true,
+      "queueHealthTimeoutSeconds": 2.0,
+      "queueHealthCacheTtlSeconds": 5.0
+    },
+    "CCP_SAFETYNET_FALLBACK_QUEUE": "tel:+886287654321",
+    "CCP_OVERFLOW_TRANSFER_TO": "tel:+886287654321",
+    "CCP_RECORDING_CONSENT": {
+      "notice_text": null,
+      "script_version": ""
+    },
+    "CCP_RETENTION": {
+      "audio_days": 180,
+      "transcript": 30
+    },
+    "CCP_SYSTEM_NAME": {
+      "effective": "客服中心",
+      "source": "env_default（QUEUE_SYSTEM_NAME 空字串 → console_settings 預設）"
+    }
+  },
+  "fake_call": {
+    "source": "deploy/.runtime/smoke/last-report.json（2026-11-25T15:19 run 20261125T151913，repo 0c4c57e，dograh 1d50b2b；本 change 前的程式）",
+    "transfer": "pass：來電說「我要找真人」→ REFER 進 queue 房（queue-zzsmoke-…），未帶工單標頭（smoke workflow 無工單 MCP）",
+    "ai_end": "pass：remote_bye",
+    "overflow": "pass：exit=bye",
+    "consent": "未啟用（RECORD_CONSENT_NOTICE_TEXT 為空）→ 不播告知、不錄音"
+  }
+}

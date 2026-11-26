@@ -5,6 +5,18 @@ from sqlalchemy.future import select
 from api.db.base_client import BaseDBClient
 from api.db.models import OrganizationConfigurationModel
 
+#: Per-tenant settings keys (mt-s1-tenant-settings). Their only writer is
+#: ``api.services.ccp.tenant_settings`` (validated, implementer-only path);
+#: this client refuses them so a new caller cannot bypass that path (task 3.6).
+CCP_KEY_PREFIX = "CCP_"
+
+
+def _refuse_ccp_key(key: str) -> None:
+    if str(key).startswith(CCP_KEY_PREFIX):
+        raise ValueError(
+            "CCP_ keys are written only by api.services.ccp.tenant_settings"
+        )
+
 
 class OrganizationConfigurationClient(BaseDBClient):
     async def get_configuration(
@@ -36,6 +48,7 @@ class OrganizationConfigurationClient(BaseDBClient):
         self, organization_id: int, key: str, value: Any
     ) -> OrganizationConfigurationModel:
         """Create or update a configuration for an organization."""
+        _refuse_ccp_key(key)
         async with self.async_session() as session:
             # First try to get existing configuration
             result = await session.execute(
@@ -68,6 +81,7 @@ class OrganizationConfigurationClient(BaseDBClient):
 
     async def delete_configuration(self, organization_id: int, key: str) -> bool:
         """Delete a configuration for an organization."""
+        _refuse_ccp_key(key)
         async with self.async_session() as session:
             result = await session.execute(
                 select(OrganizationConfigurationModel).where(

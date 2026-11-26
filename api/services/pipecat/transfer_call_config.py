@@ -185,6 +185,149 @@ def _merge_deployment_layer(config: dict) -> dict:
 _MIN_PROBE_SECONDS = 0.2
 
 
+def _check_transfer_values(
+    supplied: dict,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """形狀、高費率、健康端點白名單與秒數——開機期與寫入期共用的同一組檢查。
+
+    mt-s1-tenant-settings 2.3：自 :func:`validate_transfer_config` 抽出，供
+    ``tenant_settings.validate_group`` 對 ``CCP_TRANSFER_CONFIG`` 的寫入值重用
+    （tenant-settings〈設定值的寫入期與讀出期驗證〉：MUST NOT 另寫一份）。
+
+    ``supplied`` 是以六欄鍵名為鍵的值（形狀同 :func:`deployment_transfer_config`
+    的回傳）。回傳 ``(problems, unverifiable)``：``problems`` 每項為
+    ``(欄位鍵, 訊息)``——訊息以 env 名稱指稱欄位並可能引用值，只給開機期日誌用；
+    寫入期只取欄位鍵（422 只指名欄位、不回顯值）。``unverifiable`` 同形（檢查因
+    掛載缺漏跑不成）：開機期只記錄不擋，寫入期視同不合格（寫入是外部輸入，
+    驗不了就不收）。存在性不在此：開機期要求三鍵
+    齊備，寫入期是「有 destination 才要求健康端點」，兩者規則不同。
+    """
+    problems: list[tuple[str, str]] = []
+    unverifiable: list[tuple[str, str]] = []
+
+    # ② 目的地形狀與高費率號段。兩個欄位同型、同一份解析器。
+    destinations = [
+        (key, env_name, supplied[key])
+        for key, env_name in _DEPLOYMENT_ENV_KEYS
+        if key in ("destination", "alternateDestination") and key in supplied
+    ]
+    if destinations:
+        from api.services.pipecat.capacity_gate import (
+            PREMIUM_RATE_PREFIXES,
+            _premium_rate,
+        )
+        from api.services.platform_scope import (
+            PlatformArtifactMissing,
+            log_artifact_missing,
+            parse_refer_uri,
+        )
+
+        for key, env_name, value in destinations:
+            # **``try`` 只包解析那一句**（platform review gate F-6）。原本它包住
+            # 整個迴圈，於是第一個目的地拋 ``PlatformArtifactMissing`` 就讓迴圈
+            # 整個中止——連 ``_premium_rate`` 都沒跑，而那個檢查刻意做了
+            # ``_legacy_premium_candidates`` 兜底、**不需要解析器也能跑**、且不會拋。
+            # 結果是 ``sip_uri.py`` 漏掛時 ``tel:+19005551212`` 開機全綠。通話期
+            # 有兜底所以不會真的撥出去，但**運維據以行動的那份開機報告是錯的**，
+            # 而它同時代表所有轉接都失效。
+            try:
+                parsed = parse_refer_uri(value)
+            except PlatformArtifactMissing as exc:
+                # 缺 mount 不擋開機（D-A5 的既有取捨：一個少掉的 ``-v`` MUST NOT
+                # 變成「dograh-api 不啟動」＝平台停止接聽電話）。
+                log_artifact_missing("validate_transfer_config", exc)
+                unverifiable.append(
+                    (
+                        key,
+                        f"{env_name} could not be shape-checked: the shared REFER URI "
+                        "parser is not mounted",
+                    )
+                )
+            else:
+                if not parsed.ok:
+                    # ``parsed.reason`` 依該模組契約不含輸入的任何片段——這個值
+                    # 可能是客戶號碼或內部 PBX 主機，而本訊息會進啟動日誌。
+                    problems.append(
+                        (
+                            key,
+                            f"{env_name} is not a valid REFER target: {parsed.reason}",
+                        )
+                    )
+                    continue
+
+            # 高費率判定**無條件執行**：它不依賴解析器，而它擋的是最貴的失效。
+            if _premium_rate(value):
+                problems.append(
+                    (
+                        key,
+                        f"{env_name} matches a premium-rate prefix {PREMIUM_RATE_PREFIXES}",
+                    )
+                )
+
+    # ③ queueHealthUrl 的 scheme／host 白名單。
+    health_url = supplied.get("queueHealthUrl")
+    if health_url:
+        problem = _health_url_problem(str(health_url))
+        if problem:
+            problems.append(("queueHealthUrl", f"QUEUE_HEALTH_URL {problem}"))
+        else:
+            verdicts, unchecked = _allowlist_problems(str(health_url))
+            problems.extend(("queueHealthUrl", v) for v in verdicts)
+            unverifiable.extend(("queueHealthUrl", u) for u in unchecked)
+
+    # ④ 兩個秒數：數值合法性與下界。
+    for key, env_name in _DEPLOYMENT_ENV_KEYS:
+        if key not in _NUMERIC_DEPLOYMENT_KEYS or key not in supplied:
+            continue
+        value = supplied[key]
+        if not isinstance(value, float):
+            # deployment_transfer_config 轉不動就原樣留字串——那就是「不是數字」。
+            problems.append((key, f"{env_name} is not a number: {value!r}"))
+            continue
+        # Non-finite first (platform review gate F-3). ``float("nan")`` parses
+        # fine and NaN compares False against *every* operator, so ``nan`` slips
+        # past the floor below without a word -- and then
+        # ``asyncio.wait_for(timeout=nan)`` raises TimeoutError immediately,
+        # which is exactly the failure this floor exists to prevent, in its most
+        # complete form. ``inf`` is only clamped upstream, never rejected.
+        #
+        # The platform side carries the same check in
+        # ``feature_scope_check.check_deployment_env``; that copy is deliberate
+        # (no shared carrier across the two repos) -- CHANGE BOTH TOGETHER.
+        if not math.isfinite(value):
+            problems.append(
+                (
+                    key,
+                    f"{env_name} is {value!r}, not a finite number; nan slips past "
+                    "both the floor and the upstream cap because every comparison "
+                    "against NaN is False, and a nan timeout fails instantly -- "
+                    "pinning the health verdict to unhealthy and refusing every "
+                    "in-hours transfer",
+                )
+            )
+            continue
+        if value < 0:
+            problems.append(
+                (
+                    key,
+                    f"{env_name} is {value}, negative; upstream _bounded_seconds "
+                    "silently falls back to its default, so the configured value and "
+                    "the effective value disagree with nothing saying so",
+                )
+            )
+        elif key in _FLOORED_SECONDS_KEYS and value < _MIN_PROBE_SECONDS:
+            problems.append(
+                (
+                    key,
+                    f"{env_name} is {value}, below the {_MIN_PROBE_SECONDS}s floor; "
+                    "a probe budget this small times out every time, which pins the "
+                    "health verdict to unhealthy and refuses every in-hours transfer",
+                )
+            )
+
+    return problems, unverifiable
+
+
 def validate_transfer_config() -> None:
     """開機期檢查部署層供給的 6 個值（W3a D10）。
 
@@ -243,107 +386,9 @@ def validate_transfer_config() -> None:
             continue
         problems.append(f"{env_name} is not set")
 
-    # ② 目的地形狀與高費率號段。兩個欄位同型、同一份解析器。
-    destinations = [
-        (key, env_name, supplied[key])
-        for key, env_name in _DEPLOYMENT_ENV_KEYS
-        if key in ("destination", "alternateDestination") and key in supplied
-    ]
-    if destinations:
-        from api.services.pipecat.capacity_gate import (
-            PREMIUM_RATE_PREFIXES,
-            _premium_rate,
-        )
-        from api.services.platform_scope import (
-            PlatformArtifactMissing,
-            log_artifact_missing,
-            parse_refer_uri,
-        )
-
-        for key, env_name, value in destinations:
-            # **``try`` 只包解析那一句**（platform review gate F-6）。原本它包住
-            # 整個迴圈，於是第一個目的地拋 ``PlatformArtifactMissing`` 就讓迴圈
-            # 整個中止——連 ``_premium_rate`` 都沒跑，而那個檢查刻意做了
-            # ``_legacy_premium_candidates`` 兜底、**不需要解析器也能跑**、且不會拋。
-            # 結果是 ``sip_uri.py`` 漏掛時 ``tel:+19005551212`` 開機全綠。通話期
-            # 有兜底所以不會真的撥出去，但**運維據以行動的那份開機報告是錯的**，
-            # 而它同時代表所有轉接都失效。
-            try:
-                parsed = parse_refer_uri(value)
-            except PlatformArtifactMissing as exc:
-                # 缺 mount 不擋開機（D-A5 的既有取捨：一個少掉的 ``-v`` MUST NOT
-                # 變成「dograh-api 不啟動」＝平台停止接聽電話）。
-                log_artifact_missing("validate_transfer_config", exc)
-                unverifiable.append(
-                    f"{env_name} could not be shape-checked: the shared REFER URI "
-                    "parser is not mounted"
-                )
-            else:
-                if not parsed.ok:
-                    # ``parsed.reason`` 依該模組契約不含輸入的任何片段——這個值
-                    # 可能是客戶號碼或內部 PBX 主機，而本訊息會進啟動日誌。
-                    problems.append(
-                        f"{env_name} is not a valid REFER target: {parsed.reason}"
-                    )
-                    continue
-
-            # 高費率判定**無條件執行**：它不依賴解析器，而它擋的是最貴的失效。
-            if _premium_rate(value):
-                problems.append(
-                    f"{env_name} matches a premium-rate prefix {PREMIUM_RATE_PREFIXES}"
-                )
-
-    # ③ queueHealthUrl 的 scheme／host 白名單。
-    health_url = supplied.get("queueHealthUrl")
-    if health_url:
-        problem = _health_url_problem(str(health_url))
-        if problem:
-            problems.append(f"QUEUE_HEALTH_URL {problem}")
-        else:
-            verdicts, unchecked = _allowlist_problems(str(health_url))
-            problems.extend(verdicts)
-            unverifiable.extend(unchecked)
-
-    # ④ 兩個秒數：數值合法性與下界。
-    for key, env_name in _DEPLOYMENT_ENV_KEYS:
-        if key not in _NUMERIC_DEPLOYMENT_KEYS or key not in supplied:
-            continue
-        value = supplied[key]
-        if not isinstance(value, float):
-            # deployment_transfer_config 轉不動就原樣留字串——那就是「不是數字」。
-            problems.append(f"{env_name} is not a number: {value!r}")
-            continue
-        # Non-finite first (platform review gate F-3). ``float("nan")`` parses
-        # fine and NaN compares False against *every* operator, so ``nan`` slips
-        # past the floor below without a word -- and then
-        # ``asyncio.wait_for(timeout=nan)`` raises TimeoutError immediately,
-        # which is exactly the failure this floor exists to prevent, in its most
-        # complete form. ``inf`` is only clamped upstream, never rejected.
-        #
-        # The platform side carries the same check in
-        # ``feature_scope_check.check_deployment_env``; that copy is deliberate
-        # (no shared carrier across the two repos) -- CHANGE BOTH TOGETHER.
-        if not math.isfinite(value):
-            problems.append(
-                f"{env_name} is {value!r}, not a finite number; nan slips past "
-                "both the floor and the upstream cap because every comparison "
-                "against NaN is False, and a nan timeout fails instantly -- "
-                "pinning the health verdict to unhealthy and refusing every "
-                "in-hours transfer"
-            )
-            continue
-        if value < 0:
-            problems.append(
-                f"{env_name} is {value}, negative; upstream _bounded_seconds "
-                "silently falls back to its default, so the configured value and "
-                "the effective value disagree with nothing saying so"
-            )
-        elif key in _FLOORED_SECONDS_KEYS and value < _MIN_PROBE_SECONDS:
-            problems.append(
-                f"{env_name} is {value}, below the {_MIN_PROBE_SECONDS}s floor; "
-                "a probe budget this small times out every time, which pins the "
-                "health verdict to unhealthy and refuses every in-hours transfer"
-            )
+    checked, unchecked = _check_transfer_values(supplied)
+    problems.extend(message for _key, message in checked)
+    unverifiable.extend(message for _key, message in unchecked)
 
     # 「沒驗成」永遠說出來，**且在拋例外之前說**：不合格與沒驗成可能同時發生，
     # 而 RuntimeError 只帶得走前者。先 log 才不會讓後者被前者吃掉。
