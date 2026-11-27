@@ -159,21 +159,25 @@ def validate_answer_assets() -> None:
         except Exception as e:
             kind = "invalid" if isinstance(e, ValueError) else type(e).__name__
             reason = f"{filename}: {kind}"
-            if name not in CORE_PROMPTS:
+            core = name in CORE_PROMPTS
+            if core:
+                logger.error(
+                    f"answering participant disabled: {filename}: {e} (dir {directory})"
+                )
+            else:
                 logger.error(
                     f"answering prompt {name} disabled: {filename}: {e} "
                     f"(dir {directory})"
                 )
-                call_events.emit(
-                    ANSWER_DISABLED_EVENT, room_name="", reason=reason, stage=name
-                )
-                continue
-            _prompts, _disabled_reason = {}, reason
-            logger.error(
-                f"answering participant disabled: {filename}: {e} (dir {directory})"
+            call_events.emit(
+                ANSWER_DISABLED_EVENT,
+                room_name="",
+                reason=reason,
+                stage=None if core else name,
             )
-            call_events.emit(ANSWER_DISABLED_EVENT, room_name="", reason=reason)
-            return
+            if core:
+                _prompts, _disabled_reason = {}, reason
+                return
     _prompts, _disabled_reason = loaded, None
     logger.info(
         f"answering participant ready: prompts "
