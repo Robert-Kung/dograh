@@ -295,7 +295,9 @@ def _workflow_graph(workflow):
     )
 
 
-async def _gate_allows(workflow_id: int, organization_id: int, now: datetime) -> bool:
+async def _gate_allows(
+    workflow_id: int, organization_id: int, now: datetime, *, settings=None
+) -> bool:
     """營運中 ∧ 隊列健康 — the same composed verdict ``execute_cold_transfer``
     uses (``resolve_transfer_decision``, single truth, security F7).
 
@@ -344,8 +346,11 @@ async def _gate_allows(workflow_id: int, organization_id: int, now: datetime) ->
         elif not workflow.organization_id:
             unresolved = f"workflow {workflow_id} has no organization"
         else:
+            # The deployment layer is the dispatch-resolved tenant's
+            # (mt-s1-tenant-settings D3 ④): ``settings`` is the snapshot the
+            # overflow chain loaded for ``ResolvedDid.organization_id``.
             config = await find_transfer_call_config(
-                _workflow_graph(workflow), workflow.organization_id
+                _workflow_graph(workflow), workflow.organization_id, settings=settings
             )
     except Exception as e:
         unresolved = f"lookup failed ({type(e).__name__})"
@@ -440,12 +445,20 @@ async def capacity_overflow(
                 # answering participant is load (one PeerConnection).
                 await delete_room(room_name, client)
                 return "terminated", "overflow_flood"
+            from api.services.ccp.tenant_settings import load_tenant_settings
+
+            # One snapshot for this rejected call (D6), for the tenant the
+            # dispatcher resolved from the DID (``ResolvedDid.organization_id``).
+            settings = await load_tenant_settings(organization_id)
             destination = overflow_transfer_to()
             end_reason = None
             if destination is None:
                 end_reason = "no_target"
             elif not await _gate_allows(
-                workflow_id, organization_id, now or datetime.now(timezone.utc)
+                workflow_id,
+                organization_id,
+                now or datetime.now(timezone.utc),
+                settings=settings,
             ):
                 destination, end_reason = None, "gate_closed"
             identity = await wait_for_sip_participant(room_name, lk=client)

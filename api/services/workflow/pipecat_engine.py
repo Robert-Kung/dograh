@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from pipecat.services.openai.llm import OpenAILLMService
     from pipecat.utils.tracing.tracing_context import TracingContext
 
+    from api.services.ccp.tenant_settings import TenantSettings
+
     LLMService = Union[OpenAILLMService, AnthropicLLMService, GoogleLLMService]
 
 import asyncio
@@ -91,6 +93,7 @@ class PipecatEngine:
         context_compaction_enabled: bool = False,
         workflow_run_mode: Optional[str] = None,
         room_name: Optional[str] = None,
+        tenant_settings: Optional["TenantSettings"] = None,
     ):
         self.task = task
         self.llm = llm
@@ -134,6 +137,11 @@ class PipecatEngine:
 
         # Cached organization ID (resolved lazily from workflow run)
         self._organization_id: Optional[int] = None
+
+        # The call's tenant settings snapshot (mt-s1-tenant-settings D6): one
+        # load per call. ``run_pipeline_livekit`` passes it in; other run
+        # modes load it lazily on first use (:meth:`get_tenant_settings`).
+        self._tenant_settings: Optional["TenantSettings"] = tenant_settings
 
         # Open MCP tool sessions for this call, keyed by tool_uuid
         self._mcp_sessions: Dict[str, McpToolSession] = {}
@@ -235,6 +243,24 @@ class PipecatEngine:
                 )
             )
         return self._organization_id
+
+    async def get_tenant_settings(self) -> "TenantSettings":
+        """This call's tenant snapshot (D6), loaded once for the run's
+        organization. An org-less run gets the empty snapshot — never the
+        first tenant's (D3)."""
+        if self._tenant_settings is None:
+            from api.services.ccp.tenant_settings import (
+                empty_settings,
+                load_tenant_settings,
+            )
+
+            organization_id = await self._get_organization_id()
+            self._tenant_settings = (
+                await load_tenant_settings(organization_id)
+                if organization_id
+                else empty_settings(None)
+            )
+        return self._tenant_settings
 
     def _get_otel_context(self):
         """Extract the OTel Context from the task's TracingContext.
@@ -1244,7 +1270,11 @@ class PipecatEngine:
                 find_transfer_call_config,
             )
 
-            return await find_transfer_call_config(self.workflow, organization_id)
+            return await find_transfer_call_config(
+                self.workflow,
+                organization_id,
+                settings=await self.get_tenant_settings(),
+            )
         except Exception as e:
             # The traceback stays available at DEBUG; the warning line below
             # carries the class name only (ORM / asyncpg reprs can carry the

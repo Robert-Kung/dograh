@@ -13,16 +13,24 @@ lookup so the two can never disagree on where the gate config comes from.
 layer*: their value is decided by the deployment site, not by whoever writes
 the script, so they are supplied by environment and overwrite whatever the tool
 definition carries. The other ten are *speech layer* and stay in the definition.
-:func:`deployment_transfer_config` reads the former; :func:`revalidate_transfer_config`
-merges them in **before** it validates, and :func:`validate_transfer_config`
-checks them once at boot. Why here and not in
-:func:`find_transfer_call_config`: there are **three** readers of this config,
-and only two of them go through that lookup — see the note on
-:func:`revalidate_transfer_config`.
+:func:`revalidate_transfer_config` merges them in **before** it validates, and
+:func:`validate_transfer_config` checks the env copy once at boot.
+
+**mt-s1-tenant-settings D3 — the layer is per tenant.** The merge point no
+longer reads env: its caller passes the call's tenant layer
+(``TenantSettings.transfer_platform_layer()``; for the first tenant with no
+``CCP_TRANSFER_CONFIG`` row that is :func:`deployment_transfer_config`, i.e.
+today's env values). ``platform_layer`` is keyword-only with **no default** —
+a default of "read env" would hand a caller that forgot to pass it the first
+tenant's destination, routing another tenant's caller into the first tenant's
+queue while every single-tenant test stays green. Why the merge sits in
+:func:`revalidate_transfer_config` and not in :func:`find_transfer_call_config`:
+see the reader table on :func:`revalidate_transfer_config`.
 """
 
 import math
 import os
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from loguru import logger
@@ -110,6 +118,10 @@ _FLOORED_SECONDS_KEYS = frozenset({"queueHealthTimeoutSeconds"})
 def deployment_transfer_config() -> dict:
     """部署層供給的轉接設定，只含**實際供給**的鍵。缺值不入結果、不拋例外。
 
+    **mt-s1-tenant-settings 後這是第一號租戶的預設**（D2）：只有
+    ``tenant_settings.env_settings`` 與開機期驗證讀它；收斂點不再呼叫它，
+    改由呼叫端傳入該通租戶的部署層（D3）。
+
     **每次呼叫都讀 ``os.environ``**（D2）。MUST NOT 在 import 期讀進模組常數：
     D5 宣稱「憑證輪替只要改 env 就生效、**不需要 re-apply 話術**」，而 import 期讀
     會讓一個已經起來的行程再也看不到新值。
@@ -145,8 +157,11 @@ def deployment_transfer_config() -> dict:
     return supplied
 
 
-def _merge_deployment_layer(config: dict) -> dict:
+def _merge_deployment_layer(config: dict, platform_layer: Mapping) -> dict:
     """部署層**無條件**勝出：供給即覆蓋，未供給即讓該鍵不存在。
+
+    ``platform_layer`` 是該通租戶的部署層（mt-s1-tenant-settings D3），由呼叫端
+    傳入、無預設；空 mapping ＝ 六欄全部不存在（不轉接）。
 
     **覆蓋方向不可反轉**：``fallback``（資料庫有值就用資料庫）會讓一次經編輯器的
     寫入永久壓過部署層，憑證輪替再度失效——那正是分層要消除的失效。
@@ -158,11 +173,10 @@ def _merge_deployment_layer(config: dict) -> dict:
     只做其中一件都會留下缺口：只移 fallback 而不擋開機，缺值時靜默無值
     （``queue_is_healthy`` 的 URL 缺席是 fail-open，健康閘整個消失）。
     """
-    supplied = deployment_transfer_config()
     merged = dict(config)
     for key, _env_name in _DEPLOYMENT_ENV_KEYS:
-        if key in supplied:
-            merged[key] = supplied[key]
+        if key in platform_layer:
+            merged[key] = platform_layer[key]
         else:
             merged.pop(key, None)
     return merged
@@ -509,7 +523,7 @@ def _allowlist_problems(url: str) -> tuple[list[str], list[str]]:
     return problems, []
 
 
-def revalidate_transfer_config(config: dict) -> dict:
+def revalidate_transfer_config(config: dict, *, platform_layer: Mapping) -> dict:
     """Merge the deployment layer in, then re-check every shape (issue #3, W3a).
 
     **This is also the merge point for the deployment-layer six** (W3a D3), and
@@ -519,18 +533,29 @@ def revalidate_transfer_config(config: dict) -> dict:
     the top of the one function that is itself the validator, so "merged before
     validated" holds by position.
 
-    **Why here and not in :func:`find_transfer_call_config`.** There are three
-    readers of a transfer config, and that lookup is only on two of them:
+    ``platform_layer`` is the call's tenant layer, passed by the caller
+    (mt-s1-tenant-settings D3) — keyword-only, no default; this function stays
+    synchronous and never reads env or the database itself.
 
-    ==================================== =========================== ============
-    reader                               trigger                     via lookup?
-    ==================================== =========================== ============
-    ``capacity_gate``                    capacity overflow           yes
-    ``pipecat_engine``                   press-0 / safetynet         yes
-    ``pipecat_engine_custom_tools``      caller asks for a human     **no**
-    ==================================== =========================== ============
+    **Why here and not in :func:`find_transfer_call_config`.** Three reading
+    functions call this one directly, over four call paths whose tenant comes
+    from different places (each tested on its own):
 
-    The third reads ``tool.definition["config"]`` straight off the ORM row and
+    =========================================== ==================== ===========
+    call path → reading function                tenant source        via lookup?
+    =========================================== ==================== ===========
+    ① press-0 / safetynet (``pipecat_engine``)  engine snapshot      yes (A)
+      → A :func:`find_transfer_call_config`
+    ② caller asks for a human                   engine snapshot      **no** (B)
+      (``pipecat_engine_custom_tools``)
+      → B this function, on the ORM row
+    ③ node graph has no transfer tool           caller of A          (inside A)
+      → C :func:`_deployment_only_config`
+    ④ capacity overflow (``capacity_gate``)     dispatch             yes (A)
+      → A                                       ``ResolvedDid``
+    =========================================== ==================== ===========
+
+    B reads ``tool.definition["config"]`` straight off the ORM row and
     calls *this* function directly (see the paragraph below, which predates
     W3a). Merging in the lookup instead would leave that path — the one its own
     comment calls "the highest-volume trigger" — with **no destination at all**
@@ -602,7 +627,7 @@ def revalidate_transfer_config(config: dict) -> dict:
     # skip the shape gate or the premium-rate guard: that is this change's
     # single most likely failure mode, so the merge deliberately lands above
     # the checks rather than beside them.
-    config = _merge_deployment_layer(config)
+    config = _merge_deployment_layer(config, platform_layer)
     checked = dict(config)
 
     # **健康端點那一關先跑，且在 destination 的任何早退之前**（W3a §9.4 gate2 F-35）。
@@ -737,7 +762,7 @@ def revalidate_transfer_config(config: dict) -> dict:
     return checked
 
 
-def _deployment_only_config(why: str) -> dict | None:
+def _deployment_only_config(why: str, platform_layer: Mapping) -> dict | None:
     """兩個早退點的共用處置（platform review gate F-11）。
 
     **問題**：這兩個 ``return None`` 都在 merge **之前**。持編輯器寫入權者把
@@ -776,8 +801,7 @@ def _deployment_only_config(why: str) -> dict | None:
     ``feature-scope.json`` 的 ``required_keys`` 只列兩鍵**不是** C4 的漏洞：
     它防的是「一次回送不全的寫入把營運者設定的字刪掉」，不是防無聲。
     """
-    supplied = deployment_transfer_config()
-    if not str(supplied.get("destination") or "").strip():
+    if not str(platform_layer.get("destination") or "").strip():
         return None
     _config_event(
         "transfer.failed",
@@ -787,11 +811,19 @@ def _deployment_only_config(why: str) -> dict | None:
         f"(review gate F-11). Prompt-layer messages are unavailable for this call.",
         field="tool_uuids",
     )
-    return revalidate_transfer_config({})
+    return revalidate_transfer_config({}, platform_layer=platform_layer)
 
 
-async def find_transfer_call_config(workflow, organization_id: int) -> dict | None:
+async def find_transfer_call_config(
+    workflow, organization_id: int | None, *, settings=None
+) -> dict | None:
     """Return the workflow's ``transfer_call`` tool config, or None if absent.
+
+    The deployment layer is the call's tenant layer (mt-s1-tenant-settings D3):
+    ``settings`` is the caller's already-loaded ``TenantSettings`` snapshot (one
+    load per call, D6); without it the snapshot is loaded for
+    ``organization_id``. An unknown organization gets the empty layer — never
+    the first tenant's.
 
     Scans every node's tools (a press-0 safety net is global, so the target is
     workflow-wide, not per-node) and returns the first ``transfer_call`` tool's
@@ -806,12 +838,27 @@ async def find_transfer_call_config(workflow, organization_id: int) -> dict | No
     human — fail-closed in the wrong direction for C4. What it does instead is
     re-validate the value, which is the check that actually matters here.
     """
+    if settings is None:
+        from api.services.ccp.tenant_settings import (
+            empty_settings,
+            load_tenant_settings,
+        )
+
+        settings = (
+            await load_tenant_settings(organization_id)
+            if organization_id is not None
+            else empty_settings(None)
+        )
+    platform_layer = settings.transfer_platform_layer()
+
     tool_uuids: set[str] = set()
     for node in workflow.nodes.values():
         for tu in getattr(node, "tool_uuids", None) or []:
             tool_uuids.add(tu)
     if not tool_uuids:
-        return _deployment_only_config("the node graph declares no tool_uuids")
+        return _deployment_only_config(
+            "the node graph declares no tool_uuids", platform_layer
+        )
 
     tools = await db_client.get_tools_by_uuids(list(tool_uuids), organization_id)
     transfer_tools = [
@@ -819,7 +866,7 @@ async def find_transfer_call_config(workflow, organization_id: int) -> dict | No
     ]
     if not transfer_tools:
         return _deployment_only_config(
-            "no transfer_call tool among the node graph's tool_uuids"
+            "no transfer_call tool among the node graph's tool_uuids", platform_layer
         )
 
     if len(transfer_tools) > 1:
@@ -836,7 +883,8 @@ async def find_transfer_call_config(workflow, organization_id: int) -> dict | No
         )
 
     return revalidate_transfer_config(
-        (transfer_tools[0].definition or {}).get("config", {}) or {}
+        (transfer_tools[0].definition or {}).get("config", {}) or {},
+        platform_layer=platform_layer,
     )
 
 

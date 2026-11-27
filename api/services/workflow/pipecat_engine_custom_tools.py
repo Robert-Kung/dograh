@@ -844,7 +844,13 @@ class CustomToolManager:
                 # Downstream readers (queue health, after-hours alternate) get
                 # the checked copy, so a bad health URL or alternate is dropped
                 # here too rather than used.
-                config = revalidate_transfer_config(config or {})
+                # The deployment layer is this call's tenant snapshot
+                # (mt-s1-tenant-settings D3) — never env, never another tenant.
+                tenant_settings = await self._engine.get_tenant_settings()
+                config = revalidate_transfer_config(
+                    config or {},
+                    platform_layer=tenant_settings.transfer_platform_layer(),
+                )
                 destination = config.get("destination", "")
 
                 # Validate destination phone number

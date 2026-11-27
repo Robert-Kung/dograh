@@ -18,11 +18,11 @@ from pathlib import Path
 
 import pytest
 
+from api.services.ccp.tenant_settings import env_settings
 from api.services.pipecat import transfer_call_config as tcc
 from api.services.pipecat.transfer_call_config import (
     _DEPLOYMENT_ENV_KEYS,
     deployment_transfer_config,
-    revalidate_transfer_config,
     validate_transfer_config,
 )
 from api.tests.support.platform_artifacts import (
@@ -45,6 +45,16 @@ DB_DESTINATION = "tel:+886900000001"
 GOOD_HEALTH_URL = "http://queue:8080/internal/health"
 
 ENV_BY_KEY = dict(_DEPLOYMENT_ENV_KEYS)
+
+
+def revalidate_transfer_config(config: dict) -> dict:
+    """The merge point fed the env layer — what the first tenant gets when it has
+    no ``CCP_TRANSFER_CONFIG`` row (mt-s1-tenant-settings D2/D3). These tests
+    exercise the merge and the checks; per-tenant sourcing is pinned in
+    ``test_tenant_transfer_layer.py``."""
+    return tcc.revalidate_transfer_config(
+        config, platform_layer=deployment_transfer_config()
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -176,7 +186,7 @@ def test_missing_env_leaves_the_key_absent_and_never_falls_back_to_db(monkeypatc
     _clear_deployment_env(monkeypatch)
 
     # merge 這一層：六個鍵**一個都不留**。
-    merged = tcc._merge_deployment_layer(_db_config())
+    merged = tcc._merge_deployment_layer(_db_config(), deployment_transfer_config())
     for key, _env in _DEPLOYMENT_ENV_KEYS:
         assert key not in merged, f"{key} 在 env 缺值時仍留著資料庫的值"
 
@@ -204,7 +214,7 @@ def test_partially_supplied_env_does_not_resurrect_the_other_keys(monkeypatch):
     """
     _clear_deployment_env(monkeypatch)
     monkeypatch.setenv("DOGRAH_TRANSFER_DESTINATION", GOOD_DESTINATION)
-    merged = tcc._merge_deployment_layer(_db_config())
+    merged = tcc._merge_deployment_layer(_db_config(), deployment_transfer_config())
     assert merged["destination"] == GOOD_DESTINATION
     for key, _env in _DEPLOYMENT_ENV_KEYS:
         if key == "destination":
@@ -222,7 +232,7 @@ def test_speech_layer_keys_are_never_touched(monkeypatch):
     """merge 只碰六欄。話術層被 merge 動到就是 seed-once 的反面。"""
     _set_deployment_env(monkeypatch, destination=GOOD_DESTINATION)
     before = _db_config()
-    merged = tcc._merge_deployment_layer(before)
+    merged = tcc._merge_deployment_layer(before, deployment_transfer_config())
     speech = set(before) - {key for key, _env in _DEPLOYMENT_ENV_KEYS}
     for key in speech:
         assert merged[key] == before[key]
@@ -330,7 +340,9 @@ async def test_entrypoint_lookup_path_gets_the_override(monkeypatch):
     monkeypatch.setattr(
         tcc.db_client, "get_tools_by_uuids", fake_get_tools_by_uuids, raising=True
     )
-    config = await tcc.find_transfer_call_config(_fake_workflow(), organization_id=1)
+    config = await tcc.find_transfer_call_config(
+        _fake_workflow(), organization_id=1, settings=env_settings(1)
+    )
     assert config is not None
     assert config["destination"] == GOOD_DESTINATION
     assert config["queueHealthToken"] == "env-token"
@@ -542,7 +554,7 @@ def test_boot_validation_never_silently_falls_back_to_db(monkeypatch):
     _clear_deployment_env(monkeypatch)
     with pytest.raises(RuntimeError):
         validate_transfer_config()
-    merged = tcc._merge_deployment_layer(_db_config())
+    merged = tcc._merge_deployment_layer(_db_config(), deployment_transfer_config())
     assert DB_DESTINATION not in merged.values()
     assert "db-residue-token" not in merged.values()
 
@@ -1076,7 +1088,9 @@ async def test_a_node_graph_without_tool_uuids_still_gets_the_deployment_layer(
         queueHealthUrl=GOOD_HEALTH_URL,
         queueHealthToken="env-token",
     )
-    config = await tcc.find_transfer_call_config(_FakeWorkflow([_FakeNode()]), 1)
+    config = await tcc.find_transfer_call_config(
+        _FakeWorkflow([_FakeNode()]), 1, settings=env_settings(1)
+    )
     assert config is not None, "節點圖掉了引用就整條轉真人路徑消失"
     assert config["destination"] == GOOD_DESTINATION
     assert config["queueHealthUrl"] == GOOD_HEALTH_URL, "健康閘 SHALL NOT fail-open"
@@ -1096,7 +1110,9 @@ async def test_a_workflow_that_never_transfers_still_returns_none(monkeypatch):
         "QUEUE_HEALTH_TOKEN",
     ):
         monkeypatch.delenv(name, raising=False)
-    config = await tcc.find_transfer_call_config(_FakeWorkflow([_FakeNode()]), 1)
+    config = await tcc.find_transfer_call_config(
+        _FakeWorkflow([_FakeNode()]), 1, settings=env_settings(1)
+    )
     assert config is None
 
 
@@ -1256,7 +1272,7 @@ def test_empty_tool_config_never_reaches_consumers_as_empty_dict(monkeypatch):
     monkeypatch.setattr(
         tcc, "_config_event", lambda event, message, **kw: seen.append((event, kw))
     )
-    out = tcc.revalidate_transfer_config({})
+    out = revalidate_transfer_config({})
     assert out == {"destination": ""}
     assert tcc.transfer_config_defective(out)
     # Which event depends on whether the shared REFER URI parser is mounted:

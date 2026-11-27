@@ -296,7 +296,12 @@ async def _resolve(config, monkeypatch):
 
     tool = _tool("xfer", ToolCategory.TRANSFER_CALL.value, {"config": config})
     monkeypatch.setattr(db_client, "get_tools_by_uuids", AsyncMock(return_value=[tool]))
-    return await find_transfer_call_config(_workflow_with_transfer_tool(), 42)
+    from api.services.ccp.tenant_settings import env_settings
+
+    # The env layer = the first tenant's default (mt-s1-tenant-settings D2).
+    return await find_transfer_call_config(
+        _workflow_with_transfer_tool(), 42, settings=env_settings(42)
+    )
 
 
 @requires_sip_uri
@@ -410,7 +415,12 @@ def test_ai_initiated_transfer_revalidates_its_own_config(monkeypatch):
     它因此需要自己呼叫 `revalidate_transfer_config`。這條釘的是那個函式對該路徑
     的輸入形狀真的擋得住——handler 本體的接線由下一條測試涵蓋。
     """
-    from api.services.pipecat.transfer_call_config import revalidate_transfer_config
+    from api.services.pipecat import transfer_call_config as tcc
+
+    def revalidate_transfer_config(config):
+        return tcc.revalidate_transfer_config(
+            config, platform_layer=tcc.deployment_transfer_config()
+        )
 
     # 被拒的目的地回來是**空字串**不是 None（review B-1／M-5）：None 與「這個工作流
     # 沒有轉接工具」無法區分，而 press-0 的告警分支與容量閘的排程／隊列健康閘都以
@@ -439,7 +449,9 @@ def test_transfer_handler_wiring_calls_the_revalidator():
     from api.services.workflow import pipecat_engine_custom_tools as mod
 
     src = inspect.getsource(mod)
-    assert "revalidate_transfer_config(config or {})" in src
+    assert "revalidate_transfer_config(\n                    config or {}," in src
+    # …fed the call's tenant layer, not env (mt-s1-tenant-settings D3).
+    assert "platform_layer=tenant_settings.transfer_platform_layer()" in src
 
 
 # ── 6. 通話期第三條 tool 路徑：MCP session（review B-3）────────────────────

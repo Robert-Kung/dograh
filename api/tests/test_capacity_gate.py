@@ -48,7 +48,7 @@ def events(monkeypatch):
 
 @pytest.fixture
 def gate_open(monkeypatch):
-    async def allow(workflow_id, organization_id, now):
+    async def allow(workflow_id, organization_id, now, **_kw):
         return True
 
     monkeypatch.setattr(capacity_gate, "_gate_allows", allow)
@@ -247,7 +247,7 @@ def _patch_transfer_config(monkeypatch, config):
     async def fake_get_workflow(workflow_id, *, organization_id):
         return workflow_row(organization_id=9)
 
-    async def fake_find(workflow, organization_id):
+    async def fake_find(workflow, organization_id, **_kw):
         return config
 
     monkeypatch.setattr(db_client, "get_workflow", fake_get_workflow)
@@ -318,7 +318,7 @@ async def test_overflow_transfers_caller_with_identity(monkeypatch, events, gate
 async def test_overflow_gate_closed_deletes_room(monkeypatch, events):
     monkeypatch.setenv("CAPACITY_OVERFLOW_TRANSFER_TO", "tel:+886900000000")
 
-    async def deny(workflow_id, organization_id, now):
+    async def deny(workflow_id, organization_id, now, **_kw):
         return False
 
     monkeypatch.setattr(capacity_gate, "_gate_allows", deny)

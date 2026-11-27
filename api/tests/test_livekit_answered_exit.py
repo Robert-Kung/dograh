@@ -516,7 +516,7 @@ async def test_reconcile_hand_off_answers(answer, log, events, monkeypatch):
 def gate(monkeypatch):
     verdict = {"open": True}
 
-    async def allows(workflow_id, user_id, now):
+    async def allows(workflow_id, user_id, now, **_kw):
         return verdict["open"]
 
     monkeypatch.setattr(capacity_gate, "_gate_allows", allows)
@@ -686,7 +686,7 @@ async def test_gate_lookup_gets_a_node_graph_not_the_db_row(monkeypatch):
 
     seen = {}
 
-    async def lookup(graph, organization_id):
+    async def lookup(graph, organization_id, **_kw):
         seen["tool_uuids"] = [
             tu
             for n in graph.nodes.values()

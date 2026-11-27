@@ -531,6 +531,12 @@ async def _run_pipeline_livekit_impl(
     )
     is_realtime = bool(user_config.is_realtime and user_config.realtime is not None)
 
+    # The call's tenant snapshot (mt-s1-tenant-settings D6), keyed by the
+    # DID-resolved organization the dispatcher handed us. Never raises (C4).
+    from api.services.ccp.tenant_settings import load_tenant_settings
+
+    tenant_settings = await load_tenant_settings(organization_id)
+
     transport = await create_livekit_transport(
         url,
         token,
@@ -549,6 +555,7 @@ async def _run_pipeline_livekit_impl(
         user_provider_id=user_provider_id,
         workflow_run=workflow_run,
         resolved_user_config=user_config,
+        tenant_settings=tenant_settings,
     )
 
 
@@ -591,6 +598,7 @@ async def _run_pipeline_impl(
     user_provider_id: str | None = None,
     workflow_run=None,
     resolved_user_config=None,
+    tenant_settings=None,
 ) -> None:
     """
     Run the pipeline with the given transport and configuration
@@ -876,6 +884,7 @@ async def _run_pipeline_impl(
         context_compaction_enabled=context_compaction_enabled,
         workflow_run_mode=workflow_run.mode,
         room_name=(workflow_run.initial_context or {}).get("room_name"),
+        tenant_settings=tenant_settings,
     )
 
     # Create pipeline components
