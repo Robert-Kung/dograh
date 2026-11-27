@@ -97,8 +97,18 @@ class RecordingConsentGate:
     """
 
     def __init__(
-        self, engine, *, room_name: str, workflow_run_id: int, is_realtime: bool = False
+        self,
+        engine,
+        *,
+        room_name: str,
+        workflow_run_id: int,
+        notice: tuple[str, str] | None,
+        is_realtime: bool = False,
     ):
+        # ``notice``: (text, script_version) from the call's tenant snapshot,
+        # fixed for the call — a settings change applies to the next call
+        # (mt-s1-tenant-settings D6); None = the tenant has no notice.
+        self._notice = notice
         self._engine = engine
         self._room_name = room_name
         self._workflow_run_id = workflow_run_id
@@ -162,16 +172,17 @@ class RecordingConsentGate:
         )
 
     async def play_notice(self) -> None:
-        text = consent_notice_text()
-        if text is None:
+        if self._notice is None:
             logger.info(
-                f"RECORD_CONSENT_NOTICE_TEXT not set; call {self._workflow_run_id} "
-                "proceeds without notice and without recording (fail-safe)"
+                f"no recording notice for this call's tenant; call "
+                f"{self._workflow_run_id} proceeds without notice and without "
+                "recording (fail-safe)"
             )
             # ccp W4c: "recording was off" is read from this marker, never
             # inferred from a missing consent record.
             await self._persist({"disabled": True})
             return
+        text, version = self._notice
         if self._is_realtime:
             # Speech-to-speech pipelines have no TTS service — a queued
             # TTSSpeakFrame would be silently dropped while we wrongly record
@@ -198,7 +209,6 @@ class RecordingConsentGate:
 
         # Queued, not yet spoken: a later TTS failure is not seen here.
         self._notice_played = True
-        version = consent_script_version()
         log_consent_event(
             "consent.notice_played",
             room_name=self._room_name,
@@ -214,9 +224,12 @@ class RecordingConsentGate:
 
 
 def maybe_build_consent_gate(
-    workflow_run, engine, is_realtime: bool = False
+    workflow_run, engine, *, settings, is_realtime: bool = False
 ) -> Optional[RecordingConsentGate]:
-    """A gate for every LIVEKIT inbound call; None leaves behavior unchanged."""
+    """A gate for every LIVEKIT inbound call; None leaves behavior unchanged.
+
+    ``settings``: the call's tenant snapshot — the notice text and version
+    both come from it (one snapshot, so they always match)."""
     from api.enums import WorkflowRunMode
 
     if not workflow_run or workflow_run.mode != WorkflowRunMode.LIVEKIT.value:
@@ -229,5 +242,6 @@ def maybe_build_consent_gate(
         engine,
         room_name=room_name,
         workflow_run_id=workflow_run.id,
+        notice=settings.consent_notice(),
         is_realtime=is_realtime,
     )

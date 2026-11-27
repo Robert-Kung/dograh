@@ -11,6 +11,11 @@ import pytest
 from api.services.pipecat import livekit_dispatcher, livekit_safetynet
 from api.services.pipecat.livekit_dispatcher import DispatchDedup
 from api.services.pipecat.livekit_failure_exits import CallFailureState
+from api.tests.support.livekit_failure_fakes import env_snapshot
+
+# Single-tenant baseline (mt-s1-tenant-settings AC1): every call's tenant
+# snapshot is the first tenant's env defaults.
+pytestmark = pytest.mark.usefixtures("single_tenant_env")
 
 # --- D-02: the TW hint only applies to national format ---------------------
 
@@ -41,11 +46,12 @@ async def test_hung_dispatch_times_out_to_fallback(monkeypatch):
 
     fallbacks = []
 
-    async def fallback(room, reason, run_id=None):
+    async def fallback(room, reason, run_id=None, resolved=None, **kw):
         await asyncio.sleep(0.1)  # longer than the budget: must not be cut (F5)
         fallbacks.append(reason)
 
     monkeypatch.setattr(livekit_dispatcher, "DISPATCH_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(livekit_dispatcher, "RERESOLVE_TIMEOUT_SECONDS", 0.05)
     dedup = DispatchDedup()
     assert dedup.claim("SCL_1")
     await livekit_dispatcher.dispatch_livekit_call(
@@ -175,7 +181,7 @@ def _lk(rooms, broken=()):
 async def test_reconcile_skips_a_broken_room_and_continues(monkeypatch):
     handed = []
 
-    async def fake(room, reason, run_id=None, lk=None):
+    async def fake(room, reason, run_id=None, lk=None, **kw):
         handed.append(room)
 
     monkeypatch.setattr(livekit_safetynet, "server_side_safetynet", fake)
@@ -187,7 +193,7 @@ async def test_reconcile_skips_a_broken_room_and_continues(monkeypatch):
 
 
 async def test_reconcile_hand_offs_run_concurrently(monkeypatch):
-    async def slow(room, reason, run_id=None, lk=None):
+    async def slow(room, reason, run_id=None, lk=None, **kw):
         await asyncio.sleep(0.2)
 
     monkeypatch.setattr(livekit_safetynet, "server_side_safetynet", slow)
@@ -222,14 +228,13 @@ async def test_midcall_safetynet_quiet_when_caller_left_during_transfer(monkeypa
     monkeypatch.setattr(
         livekit_safetynet, "log_event", lambda event, **kw: emitted.append(event)
     )
-    monkeypatch.setattr(
-        livekit_safetynet, "fallback_queue", lambda: "tel:+886287654321"
-    )
+    monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886287654321")
 
     class Engine:
         def __init__(self):
             self.task = types.SimpleNamespace(queue_frame=AsyncMock())
             self.end_call_with_reason = AsyncMock()
+            self.get_tenant_settings = env_snapshot
 
         _livekit_caller_left = True  # the hangup handler deferred to the flow
 

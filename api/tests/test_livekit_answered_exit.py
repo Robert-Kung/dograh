@@ -12,12 +12,18 @@ import types
 
 import pytest
 
+from api.services.ccp.tenant_settings import env_settings
 from api.services.observability import call_events
 from api.services.pipecat import capacity_gate
 from api.services.pipecat import livekit_safetynet as sn
 from api.services.pipecat.livekit_cold_transfer import SIP_KIND
 from api.services.pipecat.livekit_failure_exits import CallFailureState
 from api.tests.support.answer_fakes import install
+from api.tests.support.livekit_failure_fakes import env_snapshot
+
+# Single-tenant baseline (mt-s1-tenant-settings AC1): every call's tenant
+# snapshot is the first tenant's env defaults.
+pytestmark = pytest.mark.usefixtures("single_tenant_env")
 
 ROOM = "cs-_+886212345678_abc"
 FALLBACK = "tel:+886287654321"
@@ -253,7 +259,11 @@ async def test_delete_not_found_is_not_a_failure(events):
 
 async def _safetynet(log, reason="unmapped_did", run_id=None, **lk_kw):
     await sn.server_side_safetynet(
-        ROOM, reason, workflow_run_id=run_id, lk=_lk(log, **lk_kw)
+        ROOM,
+        reason,
+        workflow_run_id=run_id,
+        lk=_lk(log, **lk_kw),
+        settings=env_settings(None),
     )
 
 
@@ -410,6 +420,7 @@ async def test_midcall_safetynet_error_takes_the_same_exit(
     engine = types.SimpleNamespace(
         task=types.SimpleNamespace(queue_frame=broken),
         is_call_disposed=lambda: False,
+        get_tenant_settings=env_snapshot,
     )
     await sn.midcall_safetynet(
         engine,
@@ -463,7 +474,7 @@ async def test_reconcile_skips_room_being_answered(monkeypatch):
 
     handed = []
 
-    async def fake_safetynet(room, reason, run_id=None, lk=None):
+    async def fake_safetynet(room, reason, run_id=None, lk=None, **kw):
         handed.append(room)
 
     monkeypatch.setattr(sn, "server_side_safetynet", fake_safetynet)
@@ -479,6 +490,10 @@ async def test_reconcile_skips_room_being_answered(monkeypatch):
         await sn.reconcile_undispatched_rooms(lk, now=NOW, dedup=DispatchDedup()) == 0
     )
     assert handed == []
+
+
+async def _no_number_row(did):
+    return None
 
 
 async def test_reconcile_hand_off_answers(answer, log, events, monkeypatch):
@@ -497,7 +512,9 @@ async def test_reconcile_hand_off_answers(answer, log, events, monkeypatch):
     monkeypatch.setattr(livekit_cold_transfer, "WAIT_SIP_INTERVAL_SECONDS", 0.0)
 
     assert (
-        await sn.reconcile_undispatched_rooms(recon, now=NOW, dedup=DispatchDedup())
+        await sn.reconcile_undispatched_rooms(
+            recon, now=NOW, dedup=DispatchDedup(), resolver=_no_number_row
+        )
         == 1
     )
     assert log == [

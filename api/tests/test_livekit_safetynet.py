@@ -17,6 +17,7 @@ from pipecat.frames.frames import (
 )
 
 from api.db.telephony_phone_number_client import ResolvedDid
+from api.services.ccp.tenant_settings import env_settings
 from api.services.pipecat import livekit_safetynet as sn
 from api.services.pipecat.livekit_safetynet import (
     SafetynetWatchdog,
@@ -26,6 +27,11 @@ from api.services.pipecat.livekit_safetynet import (
     server_side_safetynet,
     validate_safetynet_config,
 )
+from api.tests.support.livekit_failure_fakes import env_snapshot
+
+# Single-tenant baseline (mt-s1-tenant-settings AC1): every call's tenant
+# snapshot is the first tenant's env defaults.
+pytestmark = pytest.mark.usefixtures("single_tenant_env")
 
 
 @pytest.fixture(autouse=True)
@@ -191,7 +197,9 @@ def test_claim_evicts_oldest_beyond_cap():
 @pytest.mark.asyncio
 async def test_non_cs_room_ignored(monkeypatch, events):
     lk, cap = _fake_lk([_sip_caller()])
-    await server_side_safetynet("playground-room", "no_did", lk=lk)
+    await server_side_safetynet(
+        "playground-room", "no_did", lk=lk, settings=env_settings(None)
+    )
     assert cap["transfers"] == [] and cap["deleted"] == []
     assert events == []
 
@@ -200,7 +208,13 @@ async def test_non_cs_room_ignored(monkeypatch, events):
 async def test_dispatch_refer_to_fallback_queue(monkeypatch, events):
     monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886900000000")
     lk, cap = _fake_lk([_sip_caller()])
-    await server_side_safetynet("cs-+886912", "unmapped_did", workflow_run_id=7, lk=lk)
+    await server_side_safetynet(
+        "cs-+886912",
+        "unmapped_did",
+        workflow_run_id=7,
+        lk=lk,
+        settings=env_settings(None),
+    )
     assert cap["transfers"] == ["tel:+886900000000"]
     assert cap["deleted"] == []
     assert [e["event"] for e in events] == [
@@ -216,7 +230,9 @@ async def test_dispatch_refer_to_fallback_queue(monkeypatch, events):
 async def test_dispatch_refer_failure_deletes_room(monkeypatch, events):
     monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886900000000")
     lk, cap = _fake_lk([_sip_caller()], raise_on_transfer=True)
-    await server_side_safetynet("cs-+886912", "launch_failed", lk=lk)
+    await server_side_safetynet(
+        "cs-+886912", "launch_failed", lk=lk, settings=env_settings(None)
+    )
     assert cap["deleted"] == ["cs-+886912"]
     assert [e["event"] for e in events] == [
         "safetynet.triggered",
@@ -234,7 +250,9 @@ async def test_dispatch_no_sip_caller_deletes_room(monkeypatch, events):
     monkeypatch.setattr(livekit_cold_transfer, "WAIT_SIP_INTERVAL_SECONDS", 0.0)
     web = types.SimpleNamespace(kind=0, identity="agent-1")
     lk, cap = _fake_lk([web])
-    await server_side_safetynet("cs-+886912", "no_did", lk=lk)
+    await server_side_safetynet(
+        "cs-+886912", "no_did", lk=lk, settings=env_settings(None)
+    )
     assert cap["transfers"] == []
     assert cap["deleted"] == ["cs-+886912"]
     assert events[-1]["event"] == "safetynet.terminated"
@@ -244,7 +262,9 @@ async def test_dispatch_no_sip_caller_deletes_room(monkeypatch, events):
 async def test_dispatch_unconfigured_queue_deletes_room(monkeypatch, events):
     monkeypatch.delenv("SAFETYNET_FALLBACK_QUEUE", raising=False)
     lk, cap = _fake_lk([_sip_caller()])
-    await server_side_safetynet("cs-+886912", "no_did", lk=lk)
+    await server_side_safetynet(
+        "cs-+886912", "no_did", lk=lk, settings=env_settings(None)
+    )
     assert cap["transfers"] == []
     assert cap["deleted"] == ["cs-+886912"]
 
@@ -253,9 +273,19 @@ async def test_dispatch_unconfigured_queue_deletes_room(monkeypatch, events):
 async def test_dispatch_second_trigger_same_run_skipped(monkeypatch, events):
     monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886900000000")
     lk, cap = _fake_lk([_sip_caller()])
-    await server_side_safetynet("cs-+886912", "launch_failed", workflow_run_id=9, lk=lk)
     await server_side_safetynet(
-        "cs-+886912", "pipeline_exception", workflow_run_id=9, lk=lk
+        "cs-+886912",
+        "launch_failed",
+        workflow_run_id=9,
+        lk=lk,
+        settings=env_settings(None),
+    )
+    await server_side_safetynet(
+        "cs-+886912",
+        "pipeline_exception",
+        workflow_run_id=9,
+        lk=lk,
+        settings=env_settings(None),
     )
     assert cap["transfers"] == ["tel:+886900000000"]
     assert len([e for e in events if e["event"] == "safetynet.triggered"]) == 1
@@ -267,8 +297,20 @@ async def test_dispatch_next_call_same_room_not_poisoned(monkeypatch, events):
     must not block the next call's safetynet on the same number."""
     monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886900000000")
     lk, cap = _fake_lk([_sip_caller()])
-    await server_side_safetynet("cs-+886912", "launch_failed", workflow_run_id=1, lk=lk)
-    await server_side_safetynet("cs-+886912", "launch_failed", workflow_run_id=2, lk=lk)
+    await server_side_safetynet(
+        "cs-+886912",
+        "launch_failed",
+        workflow_run_id=1,
+        lk=lk,
+        settings=env_settings(None),
+    )
+    await server_side_safetynet(
+        "cs-+886912",
+        "launch_failed",
+        workflow_run_id=2,
+        lk=lk,
+        settings=env_settings(None),
+    )
     assert len(cap["transfers"]) == 2
 
 
@@ -291,7 +333,7 @@ async def test_launch_failed_via_done_callback(monkeypatch):
 
     fb = {}
 
-    async def fallback(room, reason, workflow_run_id=None):
+    async def fallback(room, reason, workflow_run_id=None, resolved=None):
         fb.update(room=room, reason=reason, workflow_run_id=workflow_run_id)
 
     from api.db import db_client
@@ -332,7 +374,7 @@ async def test_prelaunch_failure_routes_to_fallback(monkeypatch):
 
     fb = {}
 
-    async def fallback(room, reason, workflow_run_id=None):
+    async def fallback(room, reason, workflow_run_id=None, resolved=None):
         fb.update(reason=reason, workflow_run_id=workflow_run_id)
 
     from api.db import db_client
@@ -353,7 +395,13 @@ async def test_end_only_never_refers_even_with_queue(monkeypatch, events, answer
     deleted; the platform fallback queue (first tenant's agents) is not used."""
     monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886900000000")
     lk, cap = _fake_lk([_sip_caller()], log=answer.log)
-    await server_side_safetynet("cs-+886912", "tenant_suspended", lk=lk, end_only=True)
+    await server_side_safetynet(
+        "cs-+886912",
+        "tenant_suspended",
+        lk=lk,
+        end_only=True,
+        settings=env_settings(None),
+    )
     assert cap["transfers"] == []
     assert cap["deleted"] == ["cs-+886912"]
     # review round 2 R13: the caller hears the end prompt before the room goes
@@ -439,15 +487,18 @@ async def test_route_fallback_passes_end_only(monkeypatch):
     called = {}
 
     async def fake_safetynet(
-        room, reason, workflow_run_id=None, lk=None, end_only=False
+        room, reason, workflow_run_id=None, lk=None, *, settings, end_only=False
     ):
-        called.update(reason=reason, end_only=end_only)
+        called.update(reason=reason, end_only=end_only, settings=settings)
 
     monkeypatch.setattr(sn, "server_side_safetynet", fake_safetynet)
     await await_fallback(
-        livekit_route._fallback("cs-+886912", "tenant_suspended", None, end_only=True)
+        livekit_route._fallback(
+            "cs-+886912", "tenant_suspended", None, None, end_only=True
+        )
     )
-    assert called == {"reason": "tenant_suspended", "end_only": True}
+    # end_only never loads a snapshot: nothing to REFER to.
+    assert called == {"reason": "tenant_suspended", "end_only": True, "settings": None}
 
 
 @pytest.mark.asyncio
@@ -457,12 +508,12 @@ async def test_route_fallback_wired_to_safetynet(monkeypatch):
     called = {}
 
     async def fake_safetynet(
-        room, reason, workflow_run_id=None, lk=None, end_only=False
+        room, reason, workflow_run_id=None, lk=None, *, settings, end_only=False
     ):
         called.update(room=room, reason=reason, workflow_run_id=workflow_run_id)
 
     monkeypatch.setattr(sn, "server_side_safetynet", fake_safetynet)
-    await await_fallback(livekit_route._fallback("cs-+886912", "no_did"))
+    await await_fallback(livekit_route._fallback("cs-+886912", "no_did", None, None))
     assert called == {"room": "cs-+886912", "reason": "no_did", "workflow_run_id": None}
 
 
@@ -492,7 +543,9 @@ async def test_e2e_route_fallback_refers_caller(monkeypatch, events):
 
     monkeypatch.setattr(livekit_cold_transfer, "cold_transfer_to_human", fake_transfer)
     monkeypatch.setattr(livekit_cold_transfer, "wait_for_sip_participant", fake_wait)
-    await await_fallback(livekit_route._fallback("cs-+886912345678", "unmapped_did"))
+    await await_fallback(
+        livekit_route._fallback("cs-+886912345678", "unmapped_did", None, None)
+    )
     assert captured == {
         "room": "cs-+886912345678",
         "destination": "sip:queue@pbx.example",
@@ -534,6 +587,7 @@ def _fake_engine():
         end_call_with_reason=end_call_with_reason,
         resolve_transfer_call_config=resolve_transfer_call_config,
         is_call_disposed=lambda: False,
+        get_tenant_settings=env_snapshot,
         failure_state=state,
     )
     return engine, frames, calls
@@ -658,7 +712,7 @@ async def test_midcall_engine_exception_falls_back_to_server_side(monkeypatch, e
 
     called = {}
 
-    async def fake_server_side(room, reason, workflow_run_id=None, lk=None):
+    async def fake_server_side(room, reason, workflow_run_id=None, lk=None, **kw):
         called.update(room=room, reason=reason, workflow_run_id=workflow_run_id)
 
     monkeypatch.setattr(sn, "server_side_safetynet", fake_server_side)
@@ -1084,7 +1138,7 @@ def recon(monkeypatch):
 
     handed = []
 
-    async def fake_safetynet(room, reason, run_id=None, lk=None):
+    async def fake_safetynet(room, reason, run_id=None, lk=None, **kw):
         handed.append((room, reason))
 
     monkeypatch.setattr(livekit_safetynet, "server_side_safetynet", fake_safetynet)

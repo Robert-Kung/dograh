@@ -143,6 +143,18 @@ TENANT_A = _snapshot(
 )
 TENANT_B = _snapshot(ORG_B, {"destination": B_DESTINATION})
 TENANT_B_UNSET = _snapshot(ORG_B, None)
+TENANT_B_WITH_FALLBACK = ts.TenantSettings(
+    ORG_B,
+    ts._frozen(
+        {
+            **TENANT_B.groups,
+            ts.FALLBACK: ts.Setting(
+                MappingProxyType({"destination": "tel:+886255550002"}),
+                ts.SOURCE_TENANT,
+            ),
+        }
+    ),
+)
 
 
 def _transfer_tool(config: dict | None = None):
@@ -400,7 +412,7 @@ async def test_path4_overflow_chain_loads_the_dispatch_organization(monkeypatch)
 
     async def fake_load(org):
         loaded.append(org)
-        return TENANT_B
+        return TENANT_B_WITH_FALLBACK
 
     async def spy_gate(workflow_id, organization_id, now, *, settings=None):
         gated.append(settings)
@@ -408,7 +420,6 @@ async def test_path4_overflow_chain_loads_the_dispatch_organization(monkeypatch)
 
     monkeypatch.setattr(ts, "load_tenant_settings", fake_load)
     monkeypatch.setattr(capacity_gate, "_gate_allows", spy_gate)
-    monkeypatch.setenv("CAPACITY_OVERFLOW_TRANSFER_TO", "tel:+886900000000")
 
     class _NoLk:
         async def __aenter__(self):
@@ -434,4 +445,4 @@ async def test_path4_overflow_chain_loads_the_dispatch_organization(monkeypatch)
         "cs-room", active=6, limit=6, workflow_id=1, organization_id=ORG_B
     )
     assert loaded == [ORG_B]
-    assert gated == [TENANT_B]
+    assert gated == [TENANT_B_WITH_FALLBACK]

@@ -75,10 +75,10 @@ def calls(monkeypatch):
         rec["did"] = did
         return (11, 22)
 
-    async def fallback(room, reason, workflow_run_id=None):
+    async def fallback(room, reason, workflow_run_id=None, resolved=None, **kw):
         rec["fallback"].append(reason)
 
-    async def launch(room, attrs, resolver_, fallback_, livekit_url):
+    async def launch(room, attrs, resolver_, fallback_, livekit_url, **kw):
         did = livekit_dispatcher.did_from_sip_attributes(attrs)
         if not did:
             await fallback_(room, "no_did", None)
@@ -321,7 +321,7 @@ async def test_persistent_resolver_failure_goes_to_fallback(app, monkeypatch):
     async def resolver(did):
         raise ConnectionError("db down")
 
-    async def fallback(room, reason, workflow_run_id=None):
+    async def fallback(room, reason, workflow_run_id=None, resolved=None, **kw):
         fallbacks.append((room, reason))
 
     monkeypatch.setattr(livekit_route, "_did_resolver", resolver)
@@ -340,7 +340,7 @@ async def test_dispatch_that_never_handed_off_releases_claim(monkeypatch):
     async def boom(*a, **kw):
         raise RuntimeError("dispatch broke")
 
-    async def fallback_also_broken(room, reason, run_id=None):
+    async def fallback_also_broken(room, reason, run_id=None, resolved=None, **kw):
         raise RuntimeError("safetynet spawn broke")
 
     monkeypatch.setattr(livekit_dispatcher, "_dispatch", boom)

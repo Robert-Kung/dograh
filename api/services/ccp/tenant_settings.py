@@ -68,6 +68,8 @@ CONSENT_VERSION_MAX_CODE_POINTS = 64
 #: brand-name rule (graphemes, rejected categories) runs in queue (D2/D11).
 SYSTEM_NAME_MAX_CODE_POINTS = 128
 NEVER = "never"
+#: Audio retention when ``CCP_RETENTION`` is absent (same as the env default).
+DEFAULT_AUDIO_RETENTION_DAYS = 180
 
 #: Tenant-count refresh interval (design D6 ②).
 TENANT_COUNT_REFRESH_SECONDS = 60
@@ -108,9 +110,26 @@ class TenantSettings:
         value = self.groups[FALLBACK].value
         return value["destination"] if value else None
 
+    def consent_notice(self) -> tuple[str, str] | None:
+        """``(text, script_version)`` of the recording notice, or None when
+        the tenant has none — no notice, no recording (fail-safe)."""
+        value = self.groups[CONSENT].value
+        return (value["text"], value["script_version"]) if value else None
+
+    def audio_retention_days(self) -> int:
+        """Audio retention; the code default (180) when the group is absent
+        (tenant-settings〈設定值的解析優先序〉)."""
+        value = self.groups[RETENTION].value
+        return value["audio_days"] if value else DEFAULT_AUDIO_RETENTION_DAYS
+
+    def transcript_retention(self) -> int | str | None:
+        """Days, ``"never"``, or None when absent (the sweep skips it)."""
+        value = self.groups[RETENTION].value
+        return value["transcript_days"] if value else None
+
     def overflow_transfer_to(self) -> str | None:
         """Explicit overflow target, else this tenant's fallback queue — the
-        rule of ``capacity_gate.overflow_transfer_to``, scoped to one tenant."""
+        rule of ``capacity_gate.env_overflow_transfer_to``, scoped to one tenant."""
         value = self.groups[OVERFLOW].value
         return value["destination"] if value else self.fallback_queue()
 
@@ -129,7 +148,7 @@ def env_settings(organization_id: int | None) -> TenantSettings:
         consent_script_version,
         transcript_retention,
     )
-    from api.services.pipecat.livekit_safetynet import fallback_queue
+    from api.services.pipecat.livekit_safetynet import env_fallback_queue
     from api.services.pipecat.transfer_call_config import deployment_transfer_config
 
     groups: dict[str, Setting] = {}
@@ -153,11 +172,11 @@ def env_settings(organization_id: int | None) -> TenantSettings:
         ),
         SOURCE_ENV,
     )
-    queue = fallback_queue()
+    queue = env_fallback_queue()
     if queue is not None:
         groups[FALLBACK] = Setting(MappingProxyType({"destination": queue}), SOURCE_ENV)
     # The explicit env value only: the fallback-queue default of
-    # ``capacity_gate.overflow_transfer_to`` is applied by the accessor.
+    # ``capacity_gate.env_overflow_transfer_to`` is applied by the accessor.
     overflow = (os.environ.get("CAPACITY_OVERFLOW_TRANSFER_TO") or "").strip()
     if overflow:
         groups[OVERFLOW] = Setting(
@@ -328,12 +347,31 @@ async def load_tenant_settings(organization_id: int) -> TenantSettings:
 
 async def load_unattributed_settings() -> TenantSettings:
     """A call with no number row or no DID (``ResolvedDid`` is None): the first
-    tenant's settings, as today (D7). No first tenant → empty snapshot."""
+    tenant's settings, as today (D7). No first tenant → empty snapshot; a
+    suspended first tenant → empty snapshot too (the call is not that
+    tenant's, so it ends with the end prompt rather than the "suspended" one).
+    A failed status lookup counts as active (D8)."""
     first_env = tenants.first_tenant_organization_id()
     if first_env is None:
         await first_tenant_organization_id()  # alerts
         return empty_settings(None)
+    try:
+        tenant = await tenants.get_tenant(first_env)
+    except Exception as exc:  # noqa: BLE001 - status unknown counts as active
+        logger.warning(f"first tenant status lookup failed: {exc!r}")
+        tenant = None
+    if tenant is not None and tenant.status == tenants.SUSPENDED:
+        return empty_settings(first_env)
     return await load_tenant_settings(first_env)
+
+
+async def settings_for_resolved(resolved) -> TenantSettings:
+    """Dispatch-face snapshot (D7): the number row's organization whenever a
+    row matched — mapped or not, so an unmapped number of another tenant
+    never inherits env — and the first tenant only when ``resolved`` is None."""
+    if resolved is None:
+        return await load_unattributed_settings()
+    return await load_tenant_settings(resolved.organization_id)
 
 
 async def snapshot_for_unresolved(known_org: int | None) -> TenantSettings | None:
@@ -345,8 +383,18 @@ async def snapshot_for_unresolved(known_org: int | None) -> TenantSettings | Non
     human); ③ else None — the caller plays the closing prompt and BYEs.
     """
     if known_org is not None:
+        _event(
+            "tenant_settings.unresolved",
+            "DID could not be resolved; using the organization already known "
+            "for this call",
+            organization_id=known_org,
+        )
         return await load_tenant_settings(known_org)
     if _tenant_count == 1:
+        _event(
+            "tenant_settings.unresolved",
+            "call organization unknown; single-tenant deployment, using env defaults",
+        )
         return env_settings(tenants.first_tenant_organization_id())
     _event(
         "tenant_settings.unresolved",

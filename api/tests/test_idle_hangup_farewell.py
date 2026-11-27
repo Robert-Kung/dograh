@@ -56,7 +56,7 @@ from api.tests.support.livekit_failure_fakes import (
 from api.tests.support.silence_budget import SILENCE_BUDGET, idle_hangup_silence
 
 pytestmark = pytest.mark.usefixtures(
-    "reset_safetynet_latch", "no_leaked_background_tasks"
+    "reset_safetynet_latch", "no_leaked_background_tasks", "single_tenant_env"
 )
 
 IDLE = EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value

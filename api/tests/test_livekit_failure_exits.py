@@ -62,7 +62,7 @@ from api.tests.support.livekit_failure_fakes import (
 )
 
 pytestmark = pytest.mark.usefixtures(
-    "reset_safetynet_latch", "no_leaked_background_tasks"
+    "reset_safetynet_latch", "no_leaked_background_tasks", "single_tenant_env"
 )
 
 

@@ -16,6 +16,7 @@ overflow target must stop boot, not surface on the first full-capacity call.
 import asyncio
 import os
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
@@ -25,6 +26,9 @@ from api.services.pipecat.livekit_transfer_flow import (
     resolve_transfer_decision,
     valid_destination,
 )
+
+if TYPE_CHECKING:
+    from api.services.ccp.tenant_settings import TenantSettings
 
 DEFAULT_MAX_CONCURRENT_CALLS = 6
 # Flood valve (security F4): beyond this many in-flight overflow actions the
@@ -102,19 +106,28 @@ def max_inflight_overflow() -> int:
     return int(raw) if raw else DEFAULT_MAX_INFLIGHT_OVERFLOW
 
 
-def overflow_transfer_to() -> str | None:
-    """Effective overflow REFER target, or None when nothing is configured.
+def env_overflow_transfer_to() -> str | None:
+    """The first tenant's env default overflow target, for boot validation.
 
-    ``CAPACITY_OVERFLOW_TRANSFER_TO`` when set, else the safetynet fallback
-    queue — the two nearly always point at the same human queue, and reusing
-    it avoids a second env var that silently drifts.
+    ``CAPACITY_OVERFLOW_TRANSFER_TO`` when set, else the env fallback queue —
+    the two nearly always point at the same human queue, and reusing it
+    avoids a second env var that silently drifts. Calls never read this: they
+    use :func:`overflow_transfer_to` on the call's tenant snapshot, whose env
+    layer (first tenant only) carries the same values (mt-s1-tenant-settings
+    D7).
     """
     value = (os.environ.get("CAPACITY_OVERFLOW_TRANSFER_TO") or "").strip()
     if value:
         return value
-    from api.services.pipecat.livekit_safetynet import fallback_queue
+    from api.services.pipecat.livekit_safetynet import env_fallback_queue
 
-    return fallback_queue()
+    return env_fallback_queue()
+
+
+def overflow_transfer_to(settings: "TenantSettings | None") -> str | None:
+    """The call tenant's overflow REFER target: its explicit overflow value,
+    else the same tenant's fallback queue; None without a snapshot (D7)."""
+    return settings.overflow_transfer_to() if settings is not None else None
 
 
 def _legacy_premium_candidates(destination: str) -> tuple[str, ...]:
@@ -256,7 +269,7 @@ def validate_capacity_config() -> None:
         )
     # Guard the *effective* target: the safetynet fallback carries the same
     # auto-REFER blast radius when it is what overflow will actually dial.
-    effective = overflow_transfer_to()
+    effective = env_overflow_transfer_to()
     if effective is not None and _premium_rate(effective):
         raise RuntimeError(
             f"capacity overflow target {effective!r} matches a premium-rate "
@@ -450,7 +463,7 @@ async def capacity_overflow(
             # One snapshot for this rejected call (D6), for the tenant the
             # dispatcher resolved from the DID (``ResolvedDid.organization_id``).
             settings = await load_tenant_settings(organization_id)
-            destination = overflow_transfer_to()
+            destination = overflow_transfer_to(settings)
             end_reason = None
             if destination is None:
                 end_reason = "no_target"

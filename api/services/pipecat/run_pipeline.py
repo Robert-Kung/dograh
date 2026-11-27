@@ -442,6 +442,12 @@ async def run_pipeline_livekit(
     LIVEKIT-scoped active count, and the finally below releases it.
     """
     register_active_call(workflow_run_id, reserved=reserved)
+    # The call's tenant snapshot (mt-s1-tenant-settings D6), keyed by the
+    # DID-resolved organization the dispatcher handed us: the engine and the
+    # pipeline-exception safetynet below read the same one. Never raises (C4).
+    from api.services.ccp.tenant_settings import load_tenant_settings
+
+    tenant_settings = await load_tenant_settings(organization_id)
     try:
         await _run_pipeline_livekit_impl(
             url,
@@ -452,6 +458,7 @@ async def run_pipeline_livekit(
             organization_id,
             call_context_vars=call_context_vars,
             user_provider_id=user_provider_id,
+            tenant_settings=tenant_settings,
         )
     except asyncio.CancelledError:
         raise
@@ -466,7 +473,12 @@ async def run_pipeline_livekit(
         logger.exception(f"LiveKit pipeline fatal error for room {room_name}")
         from api.services.pipecat.livekit_safetynet import server_side_safetynet
 
-        await server_side_safetynet(room_name, "pipeline_exception", workflow_run_id)
+        await server_side_safetynet(
+            room_name,
+            "pipeline_exception",
+            workflow_run_id,
+            settings=tenant_settings,
+        )
         raise
     finally:
         unregister_active_call(workflow_run_id)
@@ -486,6 +498,8 @@ async def _run_pipeline_livekit_impl(
     organization_id: int,
     call_context_vars: dict = {},
     user_provider_id: str | None = None,
+    *,
+    tenant_settings,
 ) -> None:
     """Run pipeline for a LiveKit room, mirroring the smallwebrtc path.
 
@@ -530,12 +544,6 @@ async def _run_pipeline_livekit_impl(
         workflow_configurations=run_configs,
     )
     is_realtime = bool(user_config.is_realtime and user_config.realtime is not None)
-
-    # The call's tenant snapshot (mt-s1-tenant-settings D6), keyed by the
-    # DID-resolved organization the dispatcher handed us. Never raises (C4).
-    from api.services.ccp.tenant_settings import load_tenant_settings
-
-    tenant_settings = await load_tenant_settings(organization_id)
 
     transport = await create_livekit_transport(
         url,
@@ -1156,7 +1164,10 @@ async def _run_pipeline_impl(
         from api.services.pipecat.livekit_consent import maybe_build_consent_gate
 
         consent_gate = maybe_build_consent_gate(
-            workflow_run, engine, is_realtime=is_realtime
+            workflow_run,
+            engine,
+            settings=await engine.get_tenant_settings(),
+            is_realtime=is_realtime,
         )
 
         # Register latency observer to log user-to-bot response latency

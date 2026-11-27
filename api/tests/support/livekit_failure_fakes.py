@@ -66,6 +66,13 @@ class FakeSTT:
         self._order.append("stt_stopped")
 
 
+async def env_snapshot():
+    """The first tenant's env snapshot, read at call time (after monkeypatch)."""
+    from api.services.ccp.tenant_settings import env_settings
+
+    return env_settings(None)
+
+
 class FakeEngine:
     """Engine with a scripted TTS, recording the call's exit in order.
 
@@ -87,6 +94,7 @@ class FakeEngine:
         self.task = types.SimpleNamespace(
             queue_frame=self.queue_frame, has_finished=lambda: True
         )
+        self.get_tenant_settings = env_snapshot
 
     async def queue_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
         if isinstance(frame, TTSSpeakFrame):

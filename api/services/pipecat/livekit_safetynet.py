@@ -36,7 +36,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 from loguru import logger
 
@@ -71,6 +71,9 @@ from pipecat.frames.frames import (
 )
 from pipecat.observers.base_observer import BaseObserver
 
+if TYPE_CHECKING:
+    from api.services.ccp.tenant_settings import TenantSettings
+
 _DEFAULT_MAX_SILENCE_SECONDS = 8.0
 _ANNOUNCE_MESSAGE = "為您轉接專員，請稍候。"
 _FAILURE_MESSAGE = "系統發生問題無法繼續服務，請稍後再撥，謝謝。"
@@ -80,10 +83,21 @@ _fired_runs: set[int] = set()
 _fired_order: deque = deque()
 
 
-def fallback_queue() -> Optional[str]:
-    """The configured fallback human queue, or None when unset/blank."""
+def env_fallback_queue() -> Optional[str]:
+    """The first tenant's env default fallback queue (None when unset/blank).
+
+    Read by boot validation and the first tenant's env snapshot only; calls
+    use :func:`fallback_queue` on their tenant snapshot (mt-s1-tenant-settings
+    D7) — another tenant never inherits this value.
+    """
     value = (os.environ.get("SAFETYNET_FALLBACK_QUEUE") or "").strip()
     return value or None
+
+
+def fallback_queue(settings: "TenantSettings | None") -> Optional[str]:
+    """The call tenant's fallback human queue; None without a snapshot or when
+    the tenant has none (the caller then plays the end prompt)."""
+    return settings.fallback_queue() if settings is not None else None
 
 
 def max_silence_seconds() -> float:
@@ -99,9 +113,9 @@ def validate_safetynet_config() -> None:
     fallback destination must stop the app from booting, not surface on the
     first failed call. Shape *and* premium-rate are both checked here: this is
     the only enforcement point that sees ``SAFETYNET_FALLBACK_QUEUE`` itself
-    rather than whatever ``overflow_transfer_to()`` resolves to.
+    rather than whatever ``env_overflow_transfer_to()`` resolves to.
     """
-    queue = fallback_queue()
+    queue = env_fallback_queue()
     if queue is not None:
         # Shape *and* premium-rate on the fallback queue itself, not only on
         # the capacity-overflow target. ``validate_capacity_config`` checks the
@@ -321,13 +335,19 @@ async def server_side_safetynet(
     workflow_run_id: Optional[int] = None,
     lk=None,
     *,
+    settings: "TenantSettings | None",
     end_only: bool = False,
 ) -> None:
     """Engine-free safetynet: answer, say why, REFER to the fallback queue.
 
-    ``end_only``: answer, play the end prompt and end — for calls that must
-    not reach the platform fallback queue (another org's, a suspended
-    tenant's; see ``livekit_dispatcher.end_only_reason``).
+    ``settings``: the call tenant's snapshot — the REFER target is its
+    fallback queue (mt-s1-tenant-settings D7); required so no caller can fall
+    back to another tenant's queue by omission. None, or a tenant without a
+    fallback queue → the end prompt.
+
+    ``end_only``: answer, play the end prompt and end — for a suspended
+    tenant's call or another organization's unmapped number
+    (``livekit_dispatcher.end_only_reason``).
 
     Used when no working agent is in the room — dispatch failures, the
     undispatched-room reconciler, pipeline crashes and a failed mid-call
@@ -366,11 +386,12 @@ async def server_side_safetynet(
         )
 
         async with livekit_api(lk) as client:
-            destination = None if end_only else fallback_queue()
+            destination = None if end_only else fallback_queue(settings)
             if destination is None and not end_only:
                 logger.warning(
-                    "SAFETYNET_FALLBACK_QUEUE not configured; ending call with "
-                    "the end prompt"
+                    "no fallback queue for this call's tenant "
+                    f"(organization={getattr(settings, 'organization_id', None)}); "
+                    "ending call with the end prompt"
                 )
             # Bounded wait for the SIP caller (the reconciler and crash paths
             # do not start from its join event); the identity goes straight to
@@ -459,6 +480,48 @@ async def server_side_safetynet(
             logger.error(f"safetynet last-resort delete failed for {room_name}: {e2}")
 
 
+async def dispatch_safetynet(
+    room_name: str,
+    reason: str,
+    workflow_run_id: Optional[int],
+    resolved,
+    *,
+    end_only: bool = False,
+    lk=None,
+) -> None:
+    """The dispatcher's ``Fallback``: :func:`server_side_safetynet` with the
+    snapshot of the tenant the DID resolved to (D7) — the number row's
+    organization whether or not it mapped (never env for another tenant);
+    ``resolved`` None (no number row, no DID) → the first tenant;
+    ``UNRESOLVED`` (re-resolution failed) → D6's order for an unknown
+    organization (tenant-count memory, else the end prompt). Never raises.
+    """
+    from api.services.pipecat.livekit_dispatcher import UNRESOLVED
+
+    settings = None
+    if not end_only:
+        from api.services.ccp.tenant_settings import (
+            settings_for_resolved,
+            snapshot_for_unresolved,
+        )
+
+        try:
+            if resolved is UNRESOLVED:
+                settings = await snapshot_for_unresolved(None)
+            else:
+                settings = await settings_for_resolved(resolved)
+        except Exception as e:  # noqa: BLE001 - C4: end explicitly, never silently
+            logger.exception(f"safetynet settings lookup failed for {room_name}: {e}")
+    await server_side_safetynet(
+        room_name,
+        reason,
+        workflow_run_id,
+        lk,
+        settings=settings,
+        end_only=end_only,
+    )
+
+
 async def midcall_safetynet(
     engine,
     *,
@@ -536,7 +599,7 @@ async def midcall_safetynet(
         # A stalled LLM stream would hold the prompt and the REFER back.
         await _interrupt_stalled_turn(engine)
 
-        destination = fallback_queue()
+        destination = fallback_queue(await engine.get_tenant_settings())
         if destination is None:
             # The resolver never raises (ccp#7 D4) — a failed lookup comes
             # back as None, already reported, and the blank destination below
@@ -630,9 +693,22 @@ async def midcall_safetynet(
         # The engine is too broken to end the call itself — server-side exit.
         release(workflow_run_id)
         await server_side_safetynet(
-            room_name, "midcall_safetynet_error", workflow_run_id
+            room_name,
+            "midcall_safetynet_error",
+            workflow_run_id,
+            settings=await _engine_settings(engine),
         )
     return None
+
+
+async def _engine_settings(engine) -> "TenantSettings | None":
+    """The engine's call snapshot for a last-resort exit; None (end prompt)
+    when even that fails — the engine is already known to be broken."""
+    try:
+        return await engine.get_tenant_settings()
+    except Exception as e:  # noqa: BLE001 - never raises
+        logger.warning(f"engine tenant snapshot unavailable: {e!r}")
+        return None
 
 
 async def _interrupt_stalled_turn(engine) -> None:
@@ -1100,7 +1176,7 @@ RECONCILE_FAILED_EVENT = "livekit.reconcile_failed"
 
 
 async def reconcile_undispatched_rooms(
-    lk=None, *, now: float | None = None, dedup=None
+    lk=None, *, now: float | None = None, dedup=None, resolver=None
 ) -> int:
     """Hand every ``cs-`` room whose SIP caller waits with no agent to the safetynet.
 
@@ -1122,11 +1198,25 @@ async def reconcile_undispatched_rooms(
     from api.services.pipecat.livekit_cold_transfer import SIP_KIND, livekit_api
 
     dedup = dedup or livekit_dispatcher.dispatch_dedup
+    resolver = resolver or livekit_dispatcher.resolve_inbound_did
     now = time.time() if now is None else now
 
-    async def _hand_off(client, room_name: str, key: str) -> bool:
+    async def _hand_off(client, room_name: str, key: str, attributes: dict) -> bool:
         try:
-            await server_side_safetynet(room_name, "undispatched", None, lk=client)
+            # No dispatch ran, so nothing is known about the call's tenant:
+            # resolve the DID again (mt-s1-tenant-settings D7).
+            resolved = await livekit_dispatcher.reresolve_did(
+                room_name, attributes, resolver
+            )
+            end_reason = livekit_dispatcher.end_only_reason(resolved)
+            await dispatch_safetynet(
+                room_name,
+                "undispatched",
+                None,
+                resolved,
+                end_only=end_reason is not None,
+                lk=client,
+            )
         except BaseException:
             dedup.release(key)
             raise
@@ -1162,7 +1252,7 @@ async def reconcile_undispatched_rooms(
             key = livekit_dispatcher.dispatch_key(caller)
             if not dedup.claim(key):
                 continue
-            jobs.append(_hand_off(client, room.name, key))
+            jobs.append(_hand_off(client, room.name, key, dict(caller.attributes)))
         results = await asyncio.gather(*jobs, return_exceptions=True)
     for r in results:
         if isinstance(r, BaseException):

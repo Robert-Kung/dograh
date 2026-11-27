@@ -5,6 +5,7 @@ import types
 
 import pytest
 
+from api.services.ccp.tenant_settings import env_settings
 from api.services.pipecat import livekit_consent as lc
 from api.services.pipecat.livekit_consent import (
     RecordingConsentGate,
@@ -112,12 +113,20 @@ def test_transcript_retention_unset_does_not_fail_startup(monkeypatch):
 # --- consent gate (1.2–1.4) ---
 
 
+def _env_notice():
+    """The first tenant's env notice, read after the test's monkeypatch
+    (single-tenant baseline, mt-s1-tenant-settings AC1)."""
+    return env_settings(None).consent_notice()
+
+
 @pytest.mark.asyncio
 async def test_notice_played_records_consent(monkeypatch, consent_events, db_updates):
     monkeypatch.setenv("RECORD_CONSENT_NOTICE_TEXT", "本通話將錄音。")
     monkeypatch.setenv("RECORD_CONSENT_SCRIPT_VERSION", "legal-v1")
     engine, frames = _fake_engine()
-    gate = RecordingConsentGate(engine, room_name="cs-+886912", workflow_run_id=7)
+    gate = RecordingConsentGate(
+        engine, room_name="cs-+886912", workflow_run_id=7, notice=_env_notice()
+    )
     assert not gate.should_record
     await gate.play_notice()
     await _drain()
@@ -136,7 +145,9 @@ async def test_no_notice_text_means_no_recording(
 ):
     monkeypatch.delenv("RECORD_CONSENT_NOTICE_TEXT", raising=False)
     engine, frames = _fake_engine()
-    gate = RecordingConsentGate(engine, room_name="cs-+886912", workflow_run_id=7)
+    gate = RecordingConsentGate(
+        engine, room_name="cs-+886912", workflow_run_id=7, notice=_env_notice()
+    )
     await gate.play_notice()
     await _drain()
     assert not gate.should_record  # fail-safe: 未告知不錄音
@@ -154,7 +165,9 @@ async def test_notice_failure_no_recording_call_continues(
 ):
     monkeypatch.setenv("RECORD_CONSENT_NOTICE_TEXT", "本通話將錄音。")
     engine, _ = _fake_engine(queue_raises=True)
-    gate = RecordingConsentGate(engine, room_name="cs-+886912", workflow_run_id=7)
+    gate = RecordingConsentGate(
+        engine, room_name="cs-+886912", workflow_run_id=7, notice=_env_notice()
+    )
     await gate.play_notice()
     await _drain()  # must not raise (C4)
     assert not gate.should_record
@@ -175,7 +188,9 @@ async def test_consent_persist_failure_swallowed(monkeypatch, consent_events):
 
     monkeypatch.setattr(db_client, "update_workflow_run", broken_update)
     engine, _ = _fake_engine()
-    gate = RecordingConsentGate(engine, room_name="cs-+886912", workflow_run_id=7)
+    gate = RecordingConsentGate(
+        engine, room_name="cs-+886912", workflow_run_id=7, notice=_env_notice()
+    )
     await gate.play_notice()
     await _drain()
     assert gate.should_record  # notice did play; persistence failure only logs
@@ -198,7 +213,9 @@ async def test_failure_and_disabled_persist_failures_swallowed(
 
     monkeypatch.setattr(db_client, "update_workflow_run", broken_update)
     engine, _ = _fake_engine(queue_raises=True)
-    gate = RecordingConsentGate(engine, room_name="cs-+886912", workflow_run_id=7)
+    gate = RecordingConsentGate(
+        engine, room_name="cs-+886912", workflow_run_id=7, notice=_env_notice()
+    )
     await gate.play_notice()
     await _drain()  # must not raise (C4)
     assert not gate.should_record
@@ -211,19 +228,24 @@ def test_gate_built_only_for_livekit_inbound():
         id=7,
         initial_context={"direction": "inbound", "room_name": "cs-+886912"},
     )
-    assert maybe_build_consent_gate(livekit_inbound, engine) is not None
+    assert (
+        maybe_build_consent_gate(livekit_inbound, engine, settings=env_settings(None))
+        is not None
+    )
 
     outbound = types.SimpleNamespace(
         mode="livekit", id=8, initial_context={"direction": "outbound"}
     )
-    assert maybe_build_consent_gate(outbound, engine) is None
+    assert (
+        maybe_build_consent_gate(outbound, engine, settings=env_settings(None)) is None
+    )
 
     twilio = types.SimpleNamespace(
         mode="twilio", id=9, initial_context={"direction": "inbound"}
     )
-    assert maybe_build_consent_gate(twilio, engine) is None
+    assert maybe_build_consent_gate(twilio, engine, settings=env_settings(None)) is None
 
-    assert maybe_build_consent_gate(None, engine) is None
+    assert maybe_build_consent_gate(None, engine, settings=env_settings(None)) is None
 
 
 # --- retention sweep (2.x) ---
@@ -463,7 +485,11 @@ async def test_realtime_pipeline_no_notice_no_recording(
     monkeypatch.setenv("RECORD_CONSENT_NOTICE_TEXT", "本通話將錄音。")
     engine, frames = _fake_engine()
     gate = RecordingConsentGate(
-        engine, room_name="cs-+886912", workflow_run_id=7, is_realtime=True
+        engine,
+        room_name="cs-+886912",
+        workflow_run_id=7,
+        notice=_env_notice(),
+        is_realtime=True,
     )
     await gate.play_notice()
     await _drain()
@@ -485,7 +511,9 @@ async def test_audio_greeting_no_notice_no_recording(
     engine, frames = _fake_engine()
     engine.workflow = types.SimpleNamespace(start_node_id="n1")
     engine.get_node_greeting = lambda node_id: ("audio", "42")
-    gate = RecordingConsentGate(engine, room_name="cs-+886912", workflow_run_id=7)
+    gate = RecordingConsentGate(
+        engine, room_name="cs-+886912", workflow_run_id=7, notice=_env_notice()
+    )
     await gate.play_notice()
     await _drain()
     assert not gate.should_record
@@ -501,7 +529,9 @@ async def test_text_greeting_still_records(monkeypatch, consent_events, db_updat
     engine, frames = _fake_engine()
     engine.workflow = types.SimpleNamespace(start_node_id="n1")
     engine.get_node_greeting = lambda node_id: ("text", "您好")
-    gate = RecordingConsentGate(engine, room_name="cs-+886912", workflow_run_id=7)
+    gate = RecordingConsentGate(
+        engine, room_name="cs-+886912", workflow_run_id=7, notice=_env_notice()
+    )
     await gate.play_notice()
     await _drain()
     assert gate.should_record

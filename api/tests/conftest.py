@@ -680,3 +680,21 @@ def refer(monkeypatch):
     monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", FALLBACK)
     monkeypatch.setattr(sn, "log_event", lambda *a, **k: None)
     return script
+
+
+@pytest.fixture
+def single_tenant_env(monkeypatch):
+    """Every call's tenant snapshot is the first tenant's env defaults — the
+    single-tenant baseline (mt-s1-tenant-settings AC1): tests that pin today's
+    env-driven safetynet/overflow behaviour keep their assertions. Tests of
+    the per-tenant selection itself must not use it."""
+    from api.services.ccp import tenant_settings as ts
+
+    async def load(organization_id):
+        return ts.env_settings(organization_id)
+
+    async def for_resolved(resolved):
+        return ts.env_settings(getattr(resolved, "organization_id", None))
+
+    monkeypatch.setattr(ts, "load_tenant_settings", load)
+    monkeypatch.setattr(ts, "settings_for_resolved", for_resolved)

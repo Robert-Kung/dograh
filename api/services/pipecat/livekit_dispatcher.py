@@ -48,42 +48,65 @@ RESOLVER_RETRY_DELAYS_SECONDS = (0.5, 1.0)
 # Upper bound on one dispatch attempt; past it the call goes to the fallback.
 DISPATCH_TIMEOUT_SECONDS = 15.0
 
+# Bound on re-resolving the DID for a call that failed before a run existed
+# (dispatch_error, undispatched): one attempt, no retry — the caller is
+# ringing and the usual cause is the very DB the first attempt choked on.
+RERESOLVE_TIMEOUT_SECONDS = 5.0
+
 # DID -> ResolvedDid (tenant-isolation〈來電號碼解析租戶〉): the number row's
 # organization, mapped only when number, workflow and tenant agree. Injected
 # so this layer makes no storage assumption.
 DidResolver = Callable[[str], Awaitable[Optional[ResolvedDid]]]
 
 
+class Unresolved:
+    """``Fallback``'s ``resolved`` when re-resolving the DID itself failed
+    (DB unavailable): the call's organization is unknown, which is not the
+    same as "no number row" (None). mt-s1-tenant-settings D6 decides."""
+
+    _instance = None
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __repr__(self) -> str:
+        return "UNRESOLVED"
+
+
+UNRESOLVED = Unresolved()
+
+
 class Fallback(Protocol):
-    """C4 exit for a call no agent will take: REFER to the platform fallback
-    queue, or — ``end_only`` — answer, play the end prompt and end."""
+    """C4 exit for a call no agent will take: REFER to the fallback queue of
+    the tenant ``resolved`` names (None → the first tenant;
+    mt-s1-tenant-settings D7), or — ``end_only`` — answer, play the end prompt
+    and end."""
 
     def __call__(
         self,
         room_name: str,
         reason: str,
         workflow_run_id: Optional[int],
+        resolved: "ResolvedDid | Unresolved | None",
         *,
         end_only: bool = False,
     ) -> Awaitable[None]: ...
 
 
-def end_only_reason(resolved: Optional[ResolvedDid]) -> Optional[str]:
+def end_only_reason(resolved: "ResolvedDid | Unresolved | None") -> Optional[str]:
     """Why this call must end without a REFER, or None to proceed as before.
 
     Dispatch time only, once the DID resolved (review gate S2/R4, user ruling
-    2026-11-25): the platform fallback queue is the first tenant's human
-    agents, so another organization's unmapped number, or a suspended
-    tenant's call, ends here instead of being REFERred there. Failure exits
-    before resolution (dispatch_error, undispatched) and after launch
-    (overflow, launch_failed, pipeline / mid-call safetynet) still use the
-    platform queue until mt-s1-tenant-settings resolves them per tenant
-    (residual risk R-BQ.5; user ruling 2026-11-26). Per-tenant fallback destinations and the "service
-    suspended" prompt replace this in mt-s1-tenant-settings. An unset first
-    tenant counts as "not the first tenant": end rather than REFER into a
-    queue that may be someone else's.
+    2026-11-25): a suspended tenant's call ends here (tenant-isolation
+    〈租戶狀態〉; mt-s1-tenant-settings section 7 replaces it with the "service
+    suspended" prompt), and so does another organization's unmapped number
+    (tenant-isolation〈來電號碼解析租戶〉: 播結束提示、不 REFER). Every other
+    fallback REFERs to the resolved tenant's own queue (mt-s1-tenant-settings
+    D7). An unset first tenant counts as "not the first tenant".
     """
-    if resolved is None:
+    if not isinstance(resolved, ResolvedDid):
         return None
     from api.services.ccp.tenants import SUSPENDED, first_tenant_organization_id
 
@@ -138,6 +161,66 @@ def normalize_dialed_did(raw: str | None) -> str | None:
     if normalized.address_type != "pstn":
         return None
     return normalized.canonical or None
+
+
+_ROOM_DID = re.compile(r"^cs-_([^_]+)_")
+
+
+def did_from_room_name(room_name: str | None) -> str | None:
+    """E.164 DID from a dispatch-rule room name (``cs-_<dialed>_<random>``)."""
+    match = _ROOM_DID.match(room_name or "")
+    return normalize_dialed_did(match.group(1)) if match else None
+
+
+DID_SOURCE_MISMATCH_EVENT = "livekit.did_source_mismatch"
+
+
+def did_for_reresolve(room_name: str, sip_attributes: dict | None) -> str | None:
+    """The dialed DID for re-resolution (mt-s1-tenant-settings D7, S23): the
+    SIP participant's ``sip.trunkPhoneNumber`` first, the room name only when
+    the attribute is missing. Both present and different → the attribute
+    wins and the mismatch is reported (never the numbers themselves)."""
+    from_attribute = did_from_sip_attributes(sip_attributes or {})
+    from_room = did_from_room_name(room_name)
+    if from_attribute and from_room and from_attribute != from_room:
+        logger.bind(call_event=DID_SOURCE_MISMATCH_EVENT).error(
+            f"{DID_SOURCE_MISMATCH_EVENT}: room={room_name} SIP attribute and "
+            "room name name different numbers; using the attribute"
+        )
+    return from_attribute or from_room
+
+
+async def reresolve_did(
+    room_name: str, sip_attributes: dict | None, resolver: DidResolver
+) -> "ResolvedDid | Unresolved | None":
+    """Resolve a failed call's DID again (dispatch_error, undispatched) so its
+    fallback is the tenant's, not the first tenant's by default (D7).
+
+    None when there is no DID or no number row (unattributable: first
+    tenant); :data:`UNRESOLVED` when the lookup itself fails or hangs.
+    """
+    did = did_for_reresolve(room_name, sip_attributes)
+    if did is None:
+        return None
+    try:
+        return await asyncio.wait_for(resolver(did), timeout=RERESOLVE_TIMEOUT_SECONDS)
+    except Exception as e:
+        logger.warning(
+            f"DID re-resolution failed for {room_name} ({type(e).__name__}); "
+            "organization unknown"
+        )
+        return UNRESOLVED
+
+
+async def resolve_inbound_did(did: str) -> Optional[ResolvedDid]:
+    """The production :data:`DidResolver`: same normalization as every DID
+    write path (mt-s1-foundation D3), then the number-row lookup."""
+    from api.db import db_client
+
+    canonical = normalize_dialed_did(did)
+    if canonical is None:
+        return None
+    return await db_client.find_inbound_workflow_for_did(canonical)
 
 
 def dispatch_key(participant) -> str:
@@ -267,14 +350,29 @@ async def dispatch_livekit_call(
     """
     dedup = dedup or dispatch_dedup
     handed_off = False
+    known: dict = {}
     try:
         handed_off = await _dispatch(
-            room_name, sip_attributes, resolver, fallback, livekit_url
+            room_name, sip_attributes, resolver, fallback, livekit_url, known=known
         )
     except Exception as e:
         logger.exception(f"LiveKit dispatch failed for {room_name}: {e}")
         # Before a run exists: the launch section handles its own failures.
-        await fallback(room_name, "dispatch_error", None)
+        # The tenant is the one this attempt already resolved, else the DID
+        # is resolved again — never "no result" taken as the first tenant
+        # (mt-s1-tenant-settings D6 ①, D7).
+        if "resolved" in known:
+            resolved = known["resolved"]
+        else:
+            resolved = await reresolve_did(room_name, sip_attributes, resolver)
+        end_reason = end_only_reason(resolved)
+        await fallback(
+            room_name,
+            "dispatch_error",
+            None,
+            resolved,
+            end_only=end_reason is not None,
+        )
         handed_off = True
     finally:
         if dedup_key is not None:
@@ -290,11 +388,16 @@ async def _dispatch(
     resolver: DidResolver,
     fallback: Fallback,
     livekit_url: str | None,
+    *,
+    known: dict | None = None,
 ) -> bool:
-    """One dispatch attempt; True once the call is launched or handed off."""
+    """One dispatch attempt; True once the call is launched or handed off.
+
+    ``known["resolved"]`` is set as soon as the DID resolved, so a later
+    exception's fallback still knows the call's tenant."""
     did = did_from_sip_attributes(sip_attributes)
     if not did:
-        await fallback(room_name, "no_did", None)
+        await fallback(room_name, "no_did", None, None)
         return True
 
     # Bounded (review D-05): a DB await that hangs without raising would hold
@@ -305,13 +408,15 @@ async def _dispatch(
     resolved = await asyncio.wait_for(
         _resolve_with_retry(resolver, did), timeout=DISPATCH_TIMEOUT_SECONDS
     )
+    if known is not None:
+        known["resolved"] = resolved
     # Before capacity admission: no run, no slot (tenant-isolation〈租戶狀態〉).
     end_reason = end_only_reason(resolved)
     if end_reason is not None:
-        await fallback(room_name, end_reason, None, end_only=True)
+        await fallback(room_name, end_reason, None, resolved, end_only=True)
         return True
     if resolved is None or not resolved.mapped:
-        await fallback(room_name, "unmapped_did", None)
+        await fallback(room_name, "unmapped_did", None, resolved)
         return True
 
     from api.db import db_client
@@ -384,7 +489,7 @@ async def _dispatch(
             logger.opt(exception=exc).error(
                 f"LiveKit pipeline task died for {room_name}: {exc}"
             )
-            spawn(fallback(room_name, "launch_failed", workflow_run_id))
+            spawn(fallback(room_name, "launch_failed", workflow_run_id, resolved))
 
         task = asyncio.create_task(
             run_pipeline_livekit(
@@ -403,7 +508,7 @@ async def _dispatch(
         slot_reserved = False
     except Exception as e:
         logger.exception(f"LiveKit pipeline launch failed for {room_name}: {e}")
-        await fallback(room_name, "launch_failed", workflow_run_id)
+        await fallback(room_name, "launch_failed", workflow_run_id, resolved)
     finally:
         if slot_reserved:
             release_slot()

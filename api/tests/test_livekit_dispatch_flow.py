@@ -52,7 +52,7 @@ async def test_unmapped_did_routes_to_fallback():
     async def resolver(did):
         return None
 
-    async def fallback(room, reason, workflow_run_id=None):
+    async def fallback(room, reason, workflow_run_id=None, resolved=None, **kw):
         fb["room"], fb["reason"] = room, reason
 
     await dispatch_livekit_call(
@@ -72,7 +72,7 @@ async def test_no_did_routes_to_fallback():
     async def resolver(did):
         raise AssertionError("resolver should not run without a DID")
 
-    async def fallback(room, reason, workflow_run_id=None):
+    async def fallback(room, reason, workflow_run_id=None, resolved=None, **kw):
         fb["reason"] = reason
 
     await dispatch_livekit_call("cs-_+886912345678_abc", {}, resolver, fallback)

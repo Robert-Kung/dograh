@@ -14,6 +14,10 @@ from api.services.pipecat.capacity_gate import (
     validate_capacity_config,
 )
 
+# Single-tenant baseline (mt-s1-tenant-settings AC1): every call's tenant
+# snapshot is the first tenant's env defaults.
+pytestmark = pytest.mark.usefixtures("single_tenant_env")
+
 
 @pytest.fixture(autouse=True)
 def _reset_state(monkeypatch):
@@ -181,12 +185,12 @@ def test_premium_rate_effective_fallback_fails_fast(monkeypatch):
 
 def test_target_falls_back_to_safetynet_queue(monkeypatch):
     monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886900000000")
-    assert capacity_gate.overflow_transfer_to() == "tel:+886900000000"
+    assert capacity_gate.env_overflow_transfer_to() == "tel:+886900000000"
     validate_capacity_config()
 
 
 def test_no_targets_is_valid_but_warned():
-    assert capacity_gate.overflow_transfer_to() is None
+    assert capacity_gate.env_overflow_transfer_to() is None
     validate_capacity_config()  # warning only — the delete-room leg handles it
 
 
@@ -625,7 +629,7 @@ async def test_midway_failure_releases_reservation(monkeypatch):
     monkeypatch.setattr(db_client, "create_workflow_run", broken_create)
     fb = {}
 
-    async def fallback(room, reason, workflow_run_id=None):
+    async def fallback(room, reason, workflow_run_id=None, resolved=None):
         fb["reason"] = reason
 
     await livekit_dispatcher.dispatch_livekit_call(

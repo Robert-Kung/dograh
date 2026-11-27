@@ -308,7 +308,9 @@ async def test_unmapped_first_tenant_number_uses_platform_fallback(monkeypatch):
         "cs-room", {SIP_DIALED_ATTRIBUTE: DID}, resolver, fallback, "ws://x"
     )
     assert handled is True
-    fallback.assert_awaited_once_with("cs-room", "unmapped_did", None)
+    fallback.assert_awaited_once_with(
+        "cs-room", "unmapped_did", None, ResolvedDid(None, 7, "active", False)
+    )
 
 
 @pytest.mark.scenario("tenant-isolation:停用號碼列仍歸屬其組織")
@@ -393,25 +395,28 @@ async def _dispatch_with(monkeypatch, resolved):
 @pytest.mark.scenario("livekit-dispatch:組織不一致視同未設定")
 async def test_unmapped_other_org_number_ends_without_refer(monkeypatch):
     monkeypatch.setenv("CCP_FIRST_TENANT_ORGANIZATION_ID", "1")
-    fallback = await _dispatch_with(monkeypatch, ResolvedDid(None, 7, "active", False))
+    resolved = ResolvedDid(None, 7, "active", False)
+    fallback = await _dispatch_with(monkeypatch, resolved)
     fallback.assert_awaited_once_with(
-        "cs-room", "unmapped_did_other_org", None, end_only=True
+        "cs-room", "unmapped_did_other_org", None, resolved, end_only=True
     )
 
 
 async def test_non_tenant_org_number_ends_without_refer(monkeypatch):
     monkeypatch.setenv("CCP_FIRST_TENANT_ORGANIZATION_ID", "1")
-    fallback = await _dispatch_with(monkeypatch, ResolvedDid(None, 7, None, False))
+    resolved = ResolvedDid(None, 7, None, False)
+    fallback = await _dispatch_with(monkeypatch, resolved)
     fallback.assert_awaited_once_with(
-        "cs-room", "unmapped_did_other_org", None, end_only=True
+        "cs-room", "unmapped_did_other_org", None, resolved, end_only=True
     )
 
 
 async def test_unset_first_tenant_ends_rather_than_refer(monkeypatch):
     monkeypatch.delenv("CCP_FIRST_TENANT_ORGANIZATION_ID", raising=False)
-    fallback = await _dispatch_with(monkeypatch, ResolvedDid(None, 1, "active", False))
+    resolved = ResolvedDid(None, 1, "active", False)
+    fallback = await _dispatch_with(monkeypatch, resolved)
     fallback.assert_awaited_once_with(
-        "cs-room", "unmapped_did_other_org", None, end_only=True
+        "cs-room", "unmapped_did_other_org", None, resolved, end_only=True
     )
 
 
@@ -427,7 +432,8 @@ async def test_suspended_tenant_call_ends_before_admission(monkeypatch, first):
         "try_acquire_slot",
         lambda *a: (_ for _ in ()).throw(AssertionError("no slot")),
     )
-    fallback = await _dispatch_with(monkeypatch, ResolvedDid(11, 7, "suspended", True))
+    resolved = ResolvedDid(11, 7, "suspended", True)
+    fallback = await _dispatch_with(monkeypatch, resolved)
     fallback.assert_awaited_once_with(
-        "cs-room", "tenant_suspended", None, end_only=True
+        "cs-room", "tenant_suspended", None, resolved, end_only=True
     )

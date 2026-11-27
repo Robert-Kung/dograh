@@ -23,6 +23,10 @@ from api.services.ccp import call_records as cr
 from api.services.ccp import caller_identity as ci
 from api.services.ccp import usage_report as ur
 
+# Single-tenant baseline (mt-s1-tenant-settings AC1): the requesting
+# organization's settings are the first tenant's env defaults.
+pytestmark = pytest.mark.usefixtures("single_tenant_env")
+
 NOW = datetime(2021, 11, 20, 4, 0, tzinfo=UTC)
 TZ = "Asia/Taipei"
 CODES = ["general_inquiry", "billing_inquiry"]
@@ -307,7 +311,7 @@ async def test_search_metadata(add_run, monkeypatch, async_session):
     assert result["caller_search"] == "last4_only" and result["key_mismatch"] is False
 
 
-async def test_recording_enabled_follows_the_notice_setting(monkeypatch):
+async def test_recording_enabled_follows_the_notice_setting(monkeypatch, workflow):
     monkeypatch.delenv("RECORD_CONSENT_NOTICE_TEXT", raising=False)
     assert (await _list())["recording_enabled"] is False
     monkeypatch.setenv("RECORD_CONSENT_NOTICE_TEXT", "本通話將錄音")

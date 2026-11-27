@@ -25,11 +25,7 @@ from sqlalchemy.exc import DBAPIError
 from api.db import db_client
 from api.services.ccp import call_scope as cs
 from api.services.ccp import caller_identity as ci
-from api.services.pipecat.livekit_consent import (
-    audio_retention_days,
-    consent_notice_text,
-    transcript_retention,
-)
+from api.services.ccp import tenant_settings
 
 PAGE_SIZE = 50
 MAX_DAYS = 92
@@ -327,6 +323,9 @@ async def query_calls(
         return total, pages, page, rows, coverage, fingerprint
 
     total, pages, page, rows, coverage, fingerprint = await _read(run)
+    # The requesting organization's own settings, never env for another
+    # tenant (call-records〈錄音狀態與保存期限呈現〉).
+    settings = await tenant_settings.load_tenant_settings(organization_id)
     tz = ZoneInfo(timezone)
     return {
         "total": total,
@@ -345,7 +344,7 @@ async def query_calls(
             }
             for r in rows
         ],
-        "recording_enabled": consent_notice_text() is not None,
+        "recording_enabled": settings.consent_notice() is not None,
         "caller_search": "full" if key else "last4_only",
         "caller_coverage_from": (
             coverage.astimezone(tz).date().isoformat() if coverage else None
@@ -535,7 +534,7 @@ async def get_call(
         return None
     segments, truncated = build_segments(segment_rows, row.audio_started_at)
     extracted, extracted_truncated = build_extracted(row.extracted)
-    transcript = transcript_retention()
+    settings = await tenant_settings.load_tenant_settings(organization_id)
     return {
         "run_id": row.id,
         "started_at": _iso(row.created_at),
@@ -549,8 +548,8 @@ async def get_call(
         "recording_status": row.recording_status,
         "transcript_status": row.transcript_status,
         "retention": {
-            "audio_days": audio_retention_days(),
-            "transcript": transcript,
+            "audio_days": settings.audio_retention_days(),
+            "transcript": settings.transcript_retention(),
         },
         "segments": segments,
         "segments_truncated": truncated,

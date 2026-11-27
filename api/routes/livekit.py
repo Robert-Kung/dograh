@@ -23,7 +23,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from loguru import logger
 
-from api.db import db_client
 from api.db.models import UserModel
 from api.db.telephony_phone_number_client import DidTakenError, ResolvedDid
 from api.schemas.livekit_did_mapping import (
@@ -39,9 +38,10 @@ from api.services.pipecat.livekit_did_mapping import (
     ensure_livekit_did_mapping,
 )
 from api.services.pipecat.livekit_dispatcher import (
+    Unresolved,
     handle_webhook_event,
-    normalize_dialed_did,
     record_webhook_rejected,
+    resolve_inbound_did,
 )
 
 router = APIRouter(prefix="/livekit")
@@ -50,27 +50,26 @@ WEBHOOK_PATH_SECRET_ENV = "LIVEKIT_WEBHOOK_PATH_SECRET"
 
 
 async def _did_resolver(did: str) -> ResolvedDid | None:
-    # Same normalization as every DID write path (mt-s1-foundation D3).
-    canonical = normalize_dialed_did(did)
-    if canonical is None:
-        return None
-    return await db_client.find_inbound_workflow_for_did(canonical)
+    return await resolve_inbound_did(did)
 
 
 async def _fallback(
     room_name: str,
     reason: str,
-    workflow_run_id: int | None = None,
+    workflow_run_id: int | None,
+    resolved: ResolvedDid | Unresolved | None,
     *,
     end_only: bool = False,
 ):
-    # C4: never silent — REFER the caller to the fallback human queue, or end
-    # the call explicitly. Runs in the background: the safetynet does SIP
-    # REFER network I/O. Non-cs- rooms are logged and left alone.
-    from api.services.pipecat.livekit_safetynet import server_side_safetynet, spawn
+    # C4: never silent — REFER the caller to the resolved tenant's fallback
+    # queue, or end the call explicitly. Runs in the background: the safetynet
+    # does SIP REFER network I/O. Non-cs- rooms are logged and left alone.
+    from api.services.pipecat.livekit_safetynet import dispatch_safetynet, spawn
 
     return spawn(
-        server_side_safetynet(room_name, reason, workflow_run_id, end_only=end_only)
+        dispatch_safetynet(
+            room_name, reason, workflow_run_id, resolved, end_only=end_only
+        )
     )
 
 
