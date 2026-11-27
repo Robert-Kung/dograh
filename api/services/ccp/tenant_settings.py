@@ -312,17 +312,23 @@ def _read_time_value(organization_id: int, key: str, value: Any) -> Setting:
     return _ABSENT
 
 
-async def load_tenant_settings(organization_id: int) -> TenantSettings:
+async def load_tenant_settings(
+    organization_id: int, *, strict: bool = False
+) -> TenantSettings:
     """The call's snapshot for ``organization_id`` (D2, D6).
 
     Load failure (DB unavailable) never raises (C4): the first tenant gets the
     env snapshot — dispatch_error safetynet still REFERs to a human, as before
     this change — and any other tenant an empty snapshot. Both alert.
+    ``strict`` re-raises instead: the retention sweep must not delete on a
+    stand-in period (an empty snapshot reads as the 180-day code default).
     """
     try:
         rows = await _tenant_rows(organization_id)
         first = await first_tenant_organization_id()
     except Exception as exc:  # noqa: BLE001 - C4: settings never abort a call
+        if strict:
+            raise
         is_first = organization_id == tenants.first_tenant_organization_id()
         _event(
             "tenant_settings.load_failed",

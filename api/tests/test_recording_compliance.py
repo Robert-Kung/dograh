@@ -273,6 +273,9 @@ class _FakeFS:
         return True
 
 
+RETENTION_ORG = 1
+
+
 @pytest.fixture
 def retention_env(monkeypatch):
     monkeypatch.setenv("RECORD_AUDIO_RETENTION_DAYS", "180")
@@ -294,11 +297,13 @@ def retention_env(monkeypatch):
     def page(rows, limit, after_id):
         return [r for r in rows if r.id > after_id][:limit]
 
-    async def fake_expired_audio(days, limit=500, after_id=0):
+    async def fake_expired_audio(days, *, organization_id, limit=500, after_id=0):
+        assert organization_id == RETENTION_ORG
         state["queried"]["audio"] = days
         return page(state["runs"], limit, after_id)
 
-    async def fake_expired_transcript(days, limit=500, after_id=0):
+    async def fake_expired_transcript(days, *, organization_id, limit=500, after_id=0):
+        assert organization_id == RETENTION_ORG
         state["queried"]["transcript"] = days
         return page(state["transcript_runs"], limit, after_id)
 
@@ -308,7 +313,9 @@ def retention_env(monkeypatch):
     async def fake_clear_transcript(run_id):
         state["transcript_cleared"].append(run_id)
 
-    async def fake_audit(run_id, *, object_keys, retention_days, result, scope):
+    async def fake_audit(
+        run_id, *, object_keys, retention_days, result, scope, organization_id
+    ):
         state["audits"].append(
             {
                 "run_id": run_id,
@@ -316,8 +323,18 @@ def retention_env(monkeypatch):
                 "retention_days": retention_days,
                 "result": result,
                 "scope": scope,
+                "organization_id": organization_id,
             }
         )
+
+    async def fake_orgs():
+        return [RETENTION_ORG]
+
+    async def env_snapshot(org):
+        # single-tenant baseline: the first tenant's env defaults
+        from api.services.ccp import tenant_settings as ts
+
+        return ts.env_settings(org)
 
     monkeypatch.setattr(db_client, "get_expired_audio_runs", fake_expired_audio)
     monkeypatch.setattr(
@@ -326,12 +343,14 @@ def retention_env(monkeypatch):
     monkeypatch.setattr(db_client, "clear_audio_artifacts", fake_clear)
     monkeypatch.setattr(db_client, "clear_transcript_artifacts", fake_clear_transcript)
     monkeypatch.setattr(db_client, "create_recording_retention_audit", fake_audit)
+    monkeypatch.setattr(db_client, "get_run_organization_ids", fake_orgs)
+    monkeypatch.setattr(rr, "retention_settings", env_snapshot)
     monkeypatch.setattr(rr, "get_storage_for_backend", lambda backend: state["fs"])
     state["events"] = []
     monkeypatch.setattr(
         rr,
         "log_retention_event",
-        lambda run_id, keys, days, scope: state["events"].append((run_id, scope)),
+        lambda run_id, keys, days, scope, org: state["events"].append((run_id, scope)),
     )
     return state
 
@@ -363,6 +382,7 @@ async def test_retention_deletes_all_tracks_and_audits(retention_env):
     audit = retention_env["audits"][0]
     assert audit["result"] == "ok" and audit["scope"] == "audio"
     assert audit["retention_days"] == 180
+    assert audit["organization_id"] == RETENTION_ORG
     assert retention_env["events"] == [(1, "audio")]
 
 

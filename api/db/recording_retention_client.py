@@ -60,11 +60,24 @@ _TRANSCRIPT_PENDING = """(
 
 
 class RecordingRetentionClient(BaseDBClient):
+    async def get_run_organization_ids(self) -> list[int]:
+        """Every organization that has a call — the per-tenant sweep's worklist
+        (mt-s1-tenant-settings D10), via ``idx_workflow_runs_org_created``."""
+        async with self.async_session() as session:
+            result = await session.execute(
+                select(WorkflowRunModel.organization_id)
+                .distinct()
+                .order_by(WorkflowRunModel.organization_id)
+            )
+            return list(result.scalars().all())
+
     async def _expired_runs(
         self,
         pending: str,
         days: int,
         limit: int,
+        *,
+        organization_id: int,
         params: dict | None = None,
         after_id: int = 0,
     ) -> list[WorkflowRunModel]:
@@ -74,6 +87,7 @@ class RecordingRetentionClient(BaseDBClient):
         async with self.async_session() as session:
             result = await session.execute(
                 select(WorkflowRunModel)
+                .where(WorkflowRunModel.organization_id == organization_id)
                 .where(WorkflowRunModel.created_at < cutoff)
                 .where(WorkflowRunModel.id > after_id)
                 .where(text(pending).bindparams(**(params or {})))
@@ -83,20 +97,36 @@ class RecordingRetentionClient(BaseDBClient):
             return list(result.scalars().all())
 
     async def get_expired_audio_runs(
-        self, retention_days: int, limit: int = 500, after_id: int = 0
+        self,
+        retention_days: int,
+        *,
+        organization_id: int,
+        limit: int = 500,
+        after_id: int = 0,
     ) -> list[WorkflowRunModel]:
-        """Runs still holding a mixed or per-track recording past the window.
+        """One organization's runs still holding a mixed or per-track recording
+        past the window — one tenant's period never reaches another's runs.
 
         Cleared rows never match again; failed rows are re-picked next sweep.
         """
         return await self._expired_runs(
-            _AUDIO_PENDING, retention_days, limit, after_id=after_id
+            _AUDIO_PENDING,
+            retention_days,
+            limit,
+            organization_id=organization_id,
+            after_id=after_id,
         )
 
     async def get_expired_transcript_runs(
-        self, retention_days: int, limit: int = 500, after_id: int = 0
+        self,
+        retention_days: int,
+        *,
+        organization_id: int,
+        limit: int = 500,
+        after_id: int = 0,
     ) -> list[WorkflowRunModel]:
-        """Runs past the window still holding any transcript-derived data.
+        """One organization's runs past the window still holding any
+        transcript-derived data.
 
         Every mode — an editor test call's transcript expires too.
         """
@@ -104,7 +134,8 @@ class RecordingRetentionClient(BaseDBClient):
             _TRANSCRIPT_PENDING,
             retention_days,
             limit,
-            {"keep": list(TRANSCRIPT_KEEP_KEYS)},
+            organization_id=organization_id,
+            params={"keep": list(TRANSCRIPT_KEEP_KEYS)},
             after_id=after_id,
         )
 
@@ -164,6 +195,7 @@ class RecordingRetentionClient(BaseDBClient):
         retention_days: int,
         result: str,
         scope: str,
+        organization_id: int,
     ) -> None:
         async with self.async_session() as session:
             session.add(
@@ -173,6 +205,7 @@ class RecordingRetentionClient(BaseDBClient):
                     retention_days=retention_days,
                     result=result,
                     scope=scope,
+                    organization_id=organization_id,
                 )
             )
             await session.commit()

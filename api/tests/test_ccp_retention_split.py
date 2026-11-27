@@ -69,6 +69,7 @@ async def make_run(db_session, async_session):
             await async_session.flush()
         return run.id
 
+    _make.org = org.id
     return _make
 
 
@@ -86,13 +87,21 @@ async def test_audio_candidates(make_run, db_session):
         181, transcript_url="transcripts/c.txt", meta=False
     )
 
-    picked = await _ids(db_session.get_expired_audio_runs(180, limit=10_000))
+    picked = await _ids(
+        db_session.get_expired_audio_runs(
+            180, organization_id=make_run.org, limit=10_000
+        )
+    )
     assert {old, tracks} <= picked
     assert not {fresh, transcript_only} & picked
 
     await db_session.clear_audio_artifacts(old)
     await db_session.clear_audio_artifacts(tracks)
-    picked = await _ids(db_session.get_expired_audio_runs(180, limit=10_000))
+    picked = await _ids(
+        db_session.get_expired_audio_runs(
+            180, organization_id=make_run.org, limit=10_000
+        )
+    )
     assert not {old, tracks} & picked  # idempotent
 
 
@@ -112,7 +121,11 @@ async def test_transcript_expiry_clears_every_copy(make_run, db_session, async_s
         31, meta=False, gathered_context={"mapped_call_disposition": "x"}
     )
 
-    picked = await _ids(db_session.get_expired_transcript_runs(30, limit=10_000))
+    picked = await _ids(
+        db_session.get_expired_transcript_runs(
+            30, organization_id=make_run.org, limit=10_000
+        )
+    )
     assert {run_id, editor} <= picked
     assert not {fresh, clean} & picked
 
@@ -141,14 +154,20 @@ async def test_transcript_expiry_clears_every_copy(make_run, db_session, async_s
     assert (meta.caller_masked, meta.caller_last4, meta.caller_hmac) == (None,) * 3
     assert meta.audio_started_at == STARTED
 
-    picked = await _ids(db_session.get_expired_transcript_runs(30, limit=10_000))
+    picked = await _ids(
+        db_session.get_expired_transcript_runs(
+            30, organization_id=make_run.org, limit=10_000
+        )
+    )
     assert run_id not in picked  # idempotent
 
 
 async def test_number_only_run_is_a_transcript_candidate(make_run, db_session):
     run_id = await make_run(31)
     assert run_id in await _ids(
-        db_session.get_expired_transcript_runs(30, limit=10_000)
+        db_session.get_expired_transcript_runs(
+            30, organization_id=make_run.org, limit=10_000
+        )
     )
 
 
@@ -157,7 +176,12 @@ async def test_audit_scope_is_written(make_run, db_session, async_session):
 
     run_id = await make_run(31, meta=False)
     await db_session.create_recording_retention_audit(
-        run_id, object_keys=[], retention_days=30, result="ok", scope="transcript"
+        run_id,
+        object_keys=[],
+        retention_days=30,
+        result="ok",
+        scope="transcript",
+        organization_id=make_run.org,
     )
     row = (
         await async_session.execute(
@@ -167,3 +191,4 @@ async def test_audit_scope_is_written(make_run, db_session, async_session):
         )
     ).scalar_one()
     assert row.scope == "transcript"
+    assert row.organization_id == make_run.org
