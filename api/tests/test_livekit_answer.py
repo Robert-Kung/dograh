@@ -217,6 +217,56 @@ async def test_validate_missing_file_disables_without_raising(asset_dir, events)
     assert ei.value.stage == "disabled"
 
 
+@pytest.mark.parametrize("damage", ["missing", "invalid"])
+def test_only_suspended_prompt_failing_keeps_answering(asset_dir, events, damage):
+    """mt-s1-tenant-settings 7.2: a broken "suspended" asset drops only that
+    prompt — safetynet and overflow keep answering — and pages."""
+    path = asset_dir / "answer_suspended.wav"
+    path.unlink() if damage == "missing" else _wav(path, rate=16000)
+    la.validate_answer_assets()
+    assert la._disabled_reason is None
+    assert la.prompt_available("transfer") and la.prompt_available("end")
+    assert not la.prompt_available("suspended")
+    kind = "FileNotFoundError" if damage == "missing" else "invalid"
+    assert events == [
+        {
+            "event": "answer.disabled",
+            "room_name": "",
+            "reason": f"answer_suspended.wav: {kind}",
+            "stage": "suspended",
+        }
+    ]
+
+
+def test_core_prompt_failing_disables_suspended_too(asset_dir, events):
+    """Transfer missing → today's behaviour: the whole participant is off,
+    the suspended prompt included."""
+    (asset_dir / "answer_transfer.wav").unlink()
+    la.validate_answer_assets()
+    assert la._disabled_reason == "answer_transfer.wav: FileNotFoundError"
+    assert not any(la.prompt_available(k) for k in la.PROMPT_FILES)
+    assert [e.get("stage") for e in events] == [None]
+
+
+def test_all_three_prompts_suspended_playable(asset_dir, events):
+    la.validate_answer_assets()
+    assert la._disabled_reason is None
+    assert set(la._prompts) == {"transfer", "end", "suspended"}
+    assert la.prompt_available("suspended")
+
+
+def test_hard_cap_counts_suspended_as_its_own_call(asset_dir, events):
+    """A call hears transfer/end or only "suspended": the cap is the longer of
+    the two, not all three summed (the capacity chain bound stays as today)."""
+    _wav(asset_dir / "answer_suspended.wav", frames=48000 * 2)  # 2 s
+    la.validate_answer_assets()
+    core = 2 * (0.4 + 1.0)
+    suspended = 0.3 + 2.0 + 1.0
+    assert la.hard_cap_seconds() == pytest.approx(
+        20 + 2 + max(core, suspended) + 2 + 2, abs=0.05
+    )
+
+
 @pytest.mark.parametrize(
     "kw", [{"rate": 16000}, {"channels": 2}, {"width": 1}, {"frames": 0}]
 )

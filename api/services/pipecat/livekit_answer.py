@@ -41,7 +41,16 @@ from api.services.observability import call_events
 from api.services.pipecat.livekit_dispatcher import DEFAULT_ROOM_PREFIX
 
 ANSWER_AUDIO_DIR_DEFAULT = "/srv/data/audio-platform"
-PROMPT_FILES = {"transfer": "answer_transfer.wav", "end": "answer_end.wav"}
+PROMPT_FILES = {
+    "transfer": "answer_transfer.wav",
+    "end": "answer_end.wav",
+    "suspended": "answer_suspended.wav",
+}
+# Losing one of these disables the participant; losing "suspended" only drops
+# that prompt, so a new asset cannot take the safetynet/overflow answer down
+# (livekit-answer-publisher〈固定話術素材〉, mt-s1-tenant-settings 7.1).
+CORE_PROMPTS = ("transfer", "end")
+SUSPENDED_PROMPT = "suspended"
 
 SAMPLE_RATE = 48000
 NUM_CHANNELS = 1
@@ -128,14 +137,16 @@ def _load_prompt(path: Path) -> bytes:
 
 
 def validate_answer_assets() -> None:
-    """Load and cache the two prompts at boot; never raises (design D4).
+    """Load and cache the prompts at boot, one by one; never raises (design D4).
 
-    Only with LiveKit configured. A failure disables answering and pages
-    (``answer.disabled``) instead of refusing to boot: a refusal would take
-    every AI call, the webhooks and the reconciler down to protect the few
-    calls that fall back to a 486 without it. Preflight §9b blocks the deploy;
-    this catches mount drift after it. The event carries the file name and
-    the failure's type only — no paths, no exception text.
+    Only with LiveKit configured. A transfer/end failure disables answering
+    and pages (``answer.disabled``) instead of refusing to boot: a refusal
+    would take every AI call, the webhooks and the reconciler down to protect
+    the few calls that fall back to a 486 without it. A "suspended" failure
+    only disables that prompt (:func:`prompt_available`), also paged.
+    Preflight §9b blocks the deploy; this catches mount drift after it. The
+    event carries the file name and the failure's type only — no paths, no
+    exception text.
     """
     global _prompts, _disabled_reason
     if not os.environ.get("LIVEKIT_URL"):
@@ -147,13 +158,21 @@ def validate_answer_assets() -> None:
             loaded[name] = _load_prompt(directory / filename)
         except Exception as e:
             kind = "invalid" if isinstance(e, ValueError) else type(e).__name__
-            _prompts, _disabled_reason = {}, f"{filename}: {kind}"
+            reason = f"{filename}: {kind}"
+            if name not in CORE_PROMPTS:
+                logger.error(
+                    f"answering prompt {name} disabled: {filename}: {e} "
+                    f"(dir {directory})"
+                )
+                call_events.emit(
+                    ANSWER_DISABLED_EVENT, room_name="", reason=reason, stage=name
+                )
+                continue
+            _prompts, _disabled_reason = {}, reason
             logger.error(
                 f"answering participant disabled: {filename}: {e} (dir {directory})"
             )
-            call_events.emit(
-                ANSWER_DISABLED_EVENT, room_name="", reason=_disabled_reason
-            )
+            call_events.emit(ANSWER_DISABLED_EVENT, room_name="", reason=reason)
             return
     _prompts, _disabled_reason = loaded, None
     logger.info(
@@ -163,15 +182,26 @@ def validate_answer_assets() -> None:
     )
 
 
+def prompt_available(name: str) -> bool:
+    """Whether :func:`answering` can play ``name`` — false when answering is
+    disabled or that prompt failed validation; the caller then deletes the
+    room without answering."""
+    return _disabled_reason is None and name in _prompts
+
+
 def _play_limit(pcm: bytes) -> float:
     return _prompt_seconds(pcm) + PLAY_SLACK_SECONDS
 
 
 def hard_cap_seconds() -> float:
     """The participant's own lifetime bound (design D5): connect + publish +
-    one play of each prompt + disconnect + source close. Excludes the
+    one play of each prompt a call can hear + disconnect + source close.
+    A call hears transfer and/or end, or only "suspended". Excludes the
     caller's REFER (the concurrency slot is held through it, though)."""
-    plays = sum(_play_limit(p) for p in _prompts.values())
+    plays = max(
+        sum(_play_limit(_prompts[k]) for k in CORE_PROMPTS if k in _prompts),
+        _play_limit(_prompts[SUSPENDED_PROMPT]) if SUSPENDED_PROMPT in _prompts else 0,
+    )
     return (
         CONNECT_TIMEOUT_SECONDS
         + PUBLISH_TIMEOUT_SECONDS
