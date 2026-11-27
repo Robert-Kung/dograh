@@ -68,11 +68,19 @@ IMMEDIATE_EVENTS = {
     "tenant_settings.first_tenant_unset",
     "tenant_settings.load_failed",
     "tenant_settings.unresolved",
+    # mt-s1-tenant-settings D8: a suspended tenant's call. Pages only when the
+    # "service suspended" prompt cannot play and the room is deleted
+    # unanswered; the answered case is exempt below.
+    "tenant.suspended_call",
 }
 
-# (event, stage) pairs that stay log-only although the event is immediate:
-# the caller hanging up during the prompt is not an incident.
-IMMEDIATE_EXEMPT = {("answer.failed", "caller_left")}
+# (event, stage) pairs that stay log-only although the event is immediate.
+IMMEDIATE_EXEMPT = {
+    ("answer.failed", "caller_left"),
+    # The caller hears the suspended prompt: the expected outcome of a
+    # suspension, not an incident.
+    ("tenant.suspended_call", "answer"),
+}
 
 # Immediate events whose text is re-derived on a per-call path and would
 # otherwise repeat identically for every call: send each distinct text once

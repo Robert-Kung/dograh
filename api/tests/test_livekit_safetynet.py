@@ -390,16 +390,16 @@ async def test_prelaunch_failure_routes_to_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_end_only_never_refers_even_with_queue(monkeypatch, events, answer):
-    """Another org's / a suspended tenant's call: end prompt, then the room is
-    deleted; the platform fallback queue (first tenant's agents) is not used."""
+async def test_closing_end_never_refers_even_with_queue(monkeypatch, events, answer):
+    """Another org's unmapped number: end prompt, then the room is deleted;
+    the platform fallback queue (first tenant's agents) is not used."""
     monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886900000000")
     lk, cap = _fake_lk([_sip_caller()], log=answer.log)
     await server_side_safetynet(
         "cs-+886912",
-        "tenant_suspended",
+        "unmapped_did_other_org",
         lk=lk,
-        end_only=True,
+        closing="end",
         settings=env_settings(None),
     )
     assert cap["transfers"] == []
@@ -417,21 +417,22 @@ async def test_end_only_never_refers_even_with_queue(monkeypatch, events, answer
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "resolved, reason",
-    [
-        ((11, 7, "suspended", True), "tenant_suspended"),
-        ((None, 7, "active", False), "unmapped_did_other_org"),
-    ],
-    ids=["suspended", "other-org"],
-)
-async def test_end_only_call_through_dispatch_plays_end_prompt(
-    monkeypatch, events, answer, resolved, reason
-):
-    """review round 2 R13: from the public dispatch entry with the route's real
-    fallback, a call that must not be REFERred is answered, hears the end
-    prompt and is ended — never sent to the platform queue, never silent."""
+@pytest.fixture
+def emitted(monkeypatch):
+    from api.services.observability import call_events
+
+    captured = []
+
+    def fake_emit(event, **fields):
+        captured.append({"event": event, **fields})
+
+    monkeypatch.setattr(call_events, "emit", fake_emit)
+    return captured
+
+
+async def _dispatch_through_route(monkeypatch, answer, resolved, attributes=None):
+    """Public dispatch entry with the route's real fallback (no layer between
+    the dispatcher and the answering participant mocked)."""
     from contextlib import asynccontextmanager
 
     from api.db.telephony_phone_number_client import ResolvedDid
@@ -461,11 +462,23 @@ async def test_end_only_call_through_dispatch_plays_end_prompt(
         return ResolvedDid(*resolved)
 
     await dispatch_livekit_call(
-        "cs-+886912", {SIP_DIALED_ATTRIBUTE: "+886221110002"}, resolver, fallback
+        "cs-+886912",
+        attributes or {SIP_DIALED_ATTRIBUTE: "+886221110002"},
+        resolver,
+        fallback,
     )
     for task in spawned:
         await task
+    return cap
 
+
+@pytest.mark.asyncio
+async def test_other_org_call_through_dispatch_plays_end_prompt(
+    monkeypatch, events, answer
+):
+    """review round 2 R13: a call that must not be REFERred is answered,
+    hears the end prompt and is ended — never sent to the platform queue."""
+    cap = await _dispatch_through_route(monkeypatch, answer, (None, 7, "active", False))
     assert cap["transfers"] == []
     assert answer.log == [
         ("answer", "cs-+886912"),
@@ -477,28 +490,107 @@ async def test_end_only_call_through_dispatch_plays_end_prompt(
         "safetynet.triggered",
         "safetynet.terminated",
     ]
-    assert events[0]["reason"] == reason
+    assert events[0]["reason"] == "unmapped_did_other_org"
 
 
 @pytest.mark.asyncio
-async def test_route_fallback_passes_end_only(monkeypatch):
+@pytest.mark.parametrize("mapped", [True, False], ids=["mapped", "unmapped"])
+async def test_suspended_call_through_dispatch_plays_suspended_prompt(
+    monkeypatch, events, emitted, answer, mapped
+):
+    """mt-s1-tenant-settings 7.3: the "service suspended" prompt, then the room
+    is deleted; no REFER, no safetynet page, one ``tenant.suspended_call``
+    without the caller's number."""
+    cap = await _dispatch_through_route(
+        monkeypatch,
+        answer,
+        (11 if mapped else None, 7, "suspended", mapped),
+        {"sip.trunkPhoneNumber": "+886221110002", "sip.phoneNumber": "+886912000111"},
+    )
+    assert cap["transfers"] == []
+    assert answer.log == [
+        ("answer", "cs-+886912"),
+        ("play", "suspended"),
+        ("delete", "cs-+886912"),
+        ("disconnect", "cs-+886912"),
+    ]
+    assert events == []  # no run: not a safetynet incident
+    suspended = [e for e in emitted if e["event"] == "tenant.suspended_call"]
+    assert suspended == [
+        {
+            "event": "tenant.suspended_call",
+            "room_name": "cs-+886912",
+            "reason": "tenant_suspended",
+            "organization_id": 7,
+            "stage": "answer",
+        }
+    ]
+    assert "+886912000111" not in repr(emitted)
+
+
+@pytest.mark.asyncio
+async def test_suspended_prompt_unavailable_deletes_room_unanswered(
+    monkeypatch, events, emitted, answer
+):
+    answer.unavailable.add("suspended")
+    cap = await _dispatch_through_route(monkeypatch, answer, (11, 7, "suspended", True))
+    assert cap["transfers"] == []
+    assert answer.entered == []  # never answered: the delete is a 486
+    assert cap["deleted"] == ["cs-+886912"]
+    assert [e["stage"] for e in emitted if e["event"] == "tenant.suspended_call"] == [
+        "prompt_unavailable"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_suspended_prompt_failure_still_deletes_room(
+    monkeypatch, emitted, answer
+):
+    """The prompt fails mid-play (or the participant is saturated): the room
+    is still deleted — an explicit end, never a silent room (C4)."""
+    answer.fail_at["suspended"] = "play"
+    cap = await _dispatch_through_route(monkeypatch, answer, (11, 7, "suspended", True))
+    assert cap["transfers"] == []
+    assert cap["deleted"] == ["cs-+886912"]
+
+
+def test_suspended_call_pages_only_when_unanswered(monkeypatch):
+    from api.services.observability import alerts
+
+    sent = []
+    monkeypatch.setenv("OBS_ALERT_WEBHOOK_URL", "http://alert.invalid")
+    monkeypatch.setattr(alerts, "spawn", lambda coro: (sent.append(coro), coro.close()))
+    for stage in ("answer", "prompt_unavailable"):
+        alerts.notify(
+            "tenant.suspended_call",
+            {"room_name": "cs-+886912", "reason": "tenant_suspended", "stage": stage},
+        )
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_route_fallback_passes_closing(monkeypatch):
     from api.routes import livekit as livekit_route
 
     called = {}
 
     async def fake_safetynet(
-        room, reason, workflow_run_id=None, lk=None, *, settings, end_only=False
+        room, reason, workflow_run_id=None, lk=None, *, settings, closing=None
     ):
-        called.update(reason=reason, end_only=end_only, settings=settings)
+        called.update(reason=reason, closing=closing, settings=settings)
 
     monkeypatch.setattr(sn, "server_side_safetynet", fake_safetynet)
     await await_fallback(
         livekit_route._fallback(
-            "cs-+886912", "tenant_suspended", None, None, end_only=True
+            "cs-+886912", "unmapped_did_other_org", None, None, closing="end"
         )
     )
-    # end_only never loads a snapshot: nothing to REFER to.
-    assert called == {"reason": "tenant_suspended", "end_only": True, "settings": None}
+    # A closing never loads a snapshot: nothing to REFER to.
+    assert called == {
+        "reason": "unmapped_did_other_org",
+        "closing": "end",
+        "settings": None,
+    }
 
 
 @pytest.mark.asyncio
@@ -508,7 +600,7 @@ async def test_route_fallback_wired_to_safetynet(monkeypatch):
     called = {}
 
     async def fake_safetynet(
-        room, reason, workflow_run_id=None, lk=None, *, settings, end_only=False
+        room, reason, workflow_run_id=None, lk=None, *, settings, closing=None
     ):
         called.update(room=room, reason=reason, workflow_run_id=workflow_run_id)
 
@@ -1154,6 +1246,92 @@ async def test_reconcile_hands_stranded_caller_to_safetynet(recon):
     assert n == 1
     assert handed == [("cs-_+886212345678_a", "undispatched")]
     assert not dedup.claim("SCL_1")  # committed: a late webhook won't dispatch
+
+
+@pytest.fixture
+def recon_kw(monkeypatch):
+    from api.services.pipecat import livekit_safetynet
+    from api.services.pipecat.livekit_dispatcher import DispatchDedup
+
+    handed = []
+
+    async def fake_safetynet(room, reason, run_id=None, lk=None, **kw):
+        handed.append((room, reason, kw))
+
+    monkeypatch.setattr(livekit_safetynet, "server_side_safetynet", fake_safetynet)
+    return livekit_safetynet, DispatchDedup(), handed
+
+
+async def test_reconcile_suspended_tenant_gets_suspended_prompt(
+    recon_kw, emitted, answer
+):
+    """7.4: no ``ResolvedDid`` — the same resolver gives the status; suspended
+    → the suspended closing, no snapshot (nothing to REFER to)."""
+    from api.db.telephony_phone_number_client import ResolvedDid
+
+    sn_, dedup, handed = recon_kw
+
+    async def resolver(did):
+        return ResolvedDid(11, 7, "suspended", True)
+
+    lk = _recon_lk(
+        {
+            "cs-_+886212345678_a": [
+                ("sip_x", SIP, NOW - 20, {"sip.trunkPhoneNumber": "+886212345678"})
+            ]
+        }
+    )
+    n = await sn_.reconcile_undispatched_rooms(
+        lk, now=NOW, dedup=dedup, resolver=resolver
+    )
+    assert n == 1
+    assert handed == [
+        (
+            "cs-_+886212345678_a",
+            "undispatched",
+            {"settings": None, "closing": "suspended"},
+        )
+    ]
+    assert [e["stage"] for e in emitted if e["event"] == "tenant.suspended_call"] == [
+        "answer"
+    ]
+
+
+async def test_reconcile_status_lookup_failure_treated_as_active(
+    recon_kw, emitted, monkeypatch
+):
+    """7.4: the lookup fails → not a closing (treated as active), D6's order
+    picks the snapshot and pages ``tenant_settings.unresolved``."""
+    from api.services.ccp import tenant_settings as ts
+    from api.services.observability import alerts
+
+    sn_, dedup, handed = recon_kw
+    paged = []
+    monkeypatch.setattr(alerts, "notify", lambda event, fields: paged.append(event))
+    monkeypatch.setattr(ts, "_tenant_count", 1)
+    monkeypatch.setenv("CCP_FIRST_TENANT_ORGANIZATION_ID", "1")
+
+    async def resolver(did):
+        raise ConnectionError("db down")
+
+    lk = _recon_lk(
+        {
+            "cs-_+886212345678_a": [
+                ("sip_x", SIP, NOW - 20, {"sip.trunkPhoneNumber": "+886212345678"})
+            ]
+        }
+    )
+    assert (
+        await sn_.reconcile_undispatched_rooms(
+            lk, now=NOW, dedup=dedup, resolver=resolver
+        )
+        == 1
+    )
+    [(room, reason, kw)] = handed
+    assert kw["closing"] is None
+    assert kw["settings"] is not None
+    assert paged == ["tenant_settings.unresolved"]
+    assert "tenant.suspended_call" not in [e["event"] for e in emitted]
 
 
 async def test_reconcile_skips_rooms_that_need_no_rescue(recon):

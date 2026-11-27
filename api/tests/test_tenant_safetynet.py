@@ -229,7 +229,7 @@ async def test_pipeline_exception_uses_the_runs_snapshot(tenants_ab, monkeypatch
     async def boom(*args, **kwargs):
         raise RuntimeError("transport connect failed")
 
-    async def capture(room, reason, run_id, lk=None, *, settings, end_only=False):
+    async def capture(room, reason, run_id, lk=None, *, settings, closing=None):
         seen["queue"] = sn.fallback_queue(settings)
 
     async def nothing(*args, **kwargs):

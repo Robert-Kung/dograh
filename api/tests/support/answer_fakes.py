@@ -5,7 +5,8 @@ exit sequence — prompts played, REFER, room delete — in one ordered log
 without rtc. ``fail_at`` makes one step raise ``AnswerFailed(stage)``:
 ``enter`` (refused before joining: ``room`` / ``disabled`` / ``saturated``),
 ``join`` (joined, then failed before yielding: ``connect`` / ``publish``),
-``transfer`` / ``end`` (that prompt's play). Like the real one it awaits
+``transfer`` / ``end`` / ``suspended`` (that prompt's play). ``unavailable``
+names the prompts ``prompt_available`` reports as failed validation. Like the real one it awaits
 ``before_disconnect`` before logging the disconnect.
 """
 
@@ -23,6 +24,7 @@ class FakeAnswering:
         self.fail_at: dict[str, str] = {}  # step -> stage
         self.raise_at: dict[str, BaseException] = {}  # step -> exception
         self.hang_at: set[str] = set()
+        self.unavailable: set[str] = set()  # prompts prompt_available denies
 
     async def _step(self, step: str) -> None:
         if step in self.hang_at:
@@ -64,4 +66,7 @@ class FakeAnswering:
 def install(monkeypatch, log: list) -> FakeAnswering:
     fake = FakeAnswering(log)
     monkeypatch.setattr(livekit_answer, "answering", fake)
+    monkeypatch.setattr(
+        livekit_answer, "prompt_available", lambda name: name not in fake.unavailable
+    )
     return fake

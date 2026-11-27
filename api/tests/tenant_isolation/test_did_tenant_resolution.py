@@ -398,7 +398,7 @@ async def test_unmapped_other_org_number_ends_without_refer(monkeypatch):
     resolved = ResolvedDid(None, 7, "active", False)
     fallback = await _dispatch_with(monkeypatch, resolved)
     fallback.assert_awaited_once_with(
-        "cs-room", "unmapped_did_other_org", None, resolved, end_only=True
+        "cs-room", "unmapped_did_other_org", None, resolved, closing="end"
     )
 
 
@@ -407,7 +407,7 @@ async def test_non_tenant_org_number_ends_without_refer(monkeypatch):
     resolved = ResolvedDid(None, 7, None, False)
     fallback = await _dispatch_with(monkeypatch, resolved)
     fallback.assert_awaited_once_with(
-        "cs-room", "unmapped_did_other_org", None, resolved, end_only=True
+        "cs-room", "unmapped_did_other_org", None, resolved, closing="end"
     )
 
 
@@ -416,7 +416,7 @@ async def test_unset_first_tenant_ends_rather_than_refer(monkeypatch):
     resolved = ResolvedDid(None, 1, "active", False)
     fallback = await _dispatch_with(monkeypatch, resolved)
     fallback.assert_awaited_once_with(
-        "cs-room", "unmapped_did_other_org", None, resolved, end_only=True
+        "cs-room", "unmapped_did_other_org", None, resolved, closing="end"
     )
 
 
@@ -435,5 +435,5 @@ async def test_suspended_tenant_call_ends_before_admission(monkeypatch, first):
     resolved = ResolvedDid(11, 7, "suspended", True)
     fallback = await _dispatch_with(monkeypatch, resolved)
     fallback.assert_awaited_once_with(
-        "cs-room", "tenant_suspended", None, resolved, end_only=True
+        "cs-room", "tenant_suspended", None, resolved, closing="suspended"
     )

@@ -73,12 +73,20 @@ from pipecat.observers.base_observer import BaseObserver
 
 if TYPE_CHECKING:
     from api.services.ccp.tenant_settings import TenantSettings
+    from api.services.pipecat.livekit_dispatcher import Closing
 
 _DEFAULT_MAX_SILENCE_SECONDS = 8.0
 _ANNOUNCE_MESSAGE = "為您轉接專員，請稍候。"
 _FAILURE_MESSAGE = "系統發生問題無法繼續服務，請稍後再撥，謝謝。"
 
 _MAX_FIRED = 1024
+
+# mt-s1-tenant-settings D8: a suspended tenant's call. ``stage`` tells the
+# alerting whether the caller hears the prompt (log-only) or the room is
+# deleted unanswered (immediate).
+TENANT_SUSPENDED_CALL_EVENT = "tenant.suspended_call"
+SUSPENDED_STAGE_ANSWER = "answer"
+SUSPENDED_STAGE_UNAVAILABLE = "prompt_unavailable"
 _fired_runs: set[int] = set()
 _fired_order: deque = deque()
 
@@ -251,6 +259,7 @@ async def answer_then_exit(
     destination: Optional[str],
     reason: str,
     workflow_run_id: Optional[int] = None,
+    closing_prompt: str = "end",
 ) -> AnswerExit:
     """Answer the ringing caller, say why, then REFER or end (answer-before-refer).
 
@@ -267,7 +276,8 @@ async def answer_then_exit(
     other backstop. Entering covers "may have been answered": deleting a room
     that never got answered is a 486, an explicit end all the same.
 
-    ``destination`` None → end prompt only. Otherwise transfer prompt, the
+    ``destination`` None → ``closing_prompt`` only (the end prompt, or
+    "suspended" for a suspended tenant's call). Otherwise transfer prompt, the
     unchanged ``cold_transfer_to_human`` (R-AV.10: no headers here — there is
     no ticket to sign), and the end prompt if the REFER fails. Never raises
     except ``CancelledError``.
@@ -301,7 +311,7 @@ async def answer_then_exit(
             before_disconnect=_delete_unless_transferred,
         ) as ans:
             if destination is None:
-                await ans.play("end")
+                await ans.play(closing_prompt)
                 return AnswerExit("ended")
             await ans.play("transfer")
             result = await cold_transfer_to_human(
@@ -336,7 +346,7 @@ async def server_side_safetynet(
     lk=None,
     *,
     settings: "TenantSettings | None",
-    end_only: bool = False,
+    closing: Optional["Closing"] = None,
 ) -> None:
     """Engine-free safetynet: answer, say why, REFER to the fallback queue.
 
@@ -345,9 +355,9 @@ async def server_side_safetynet(
     back to another tenant's queue by omission. None, or a tenant without a
     fallback queue → the end prompt.
 
-    ``end_only``: answer, play the end prompt and end — for a suspended
-    tenant's call or another organization's unmapped number
-    (``livekit_dispatcher.end_only_reason``).
+    ``closing``: no REFER (``livekit_dispatcher.closing_for``) — ``"end"``
+    (another organization's unmapped number): answer, play the end prompt and
+    end; ``"suspended"``: :func:`_suspended_exit`.
 
     Used when no working agent is in the room — dispatch failures, the
     undispatched-room reconciler, pipeline crashes and a failed mid-call
@@ -367,6 +377,11 @@ async def server_side_safetynet(
             f"safetynet already fired for run {workflow_run_id}; skipping {reason}"
         )
         return
+
+    if closing == "suspended":
+        await _suspended_exit(room_name, reason, lk)
+        return
+    end_only = closing == "end"
 
     started = time.monotonic()
 
@@ -486,7 +501,7 @@ async def dispatch_safetynet(
     workflow_run_id: Optional[int],
     resolved,
     *,
-    end_only: bool = False,
+    closing: Optional["Closing"] = None,
     lk=None,
 ) -> None:
     """The dispatcher's ``Fallback``: :func:`server_side_safetynet` with the
@@ -494,12 +509,31 @@ async def dispatch_safetynet(
     organization whether or not it mapped (never env for another tenant);
     ``resolved`` None (no number row, no DID) → the first tenant;
     ``UNRESOLVED`` (re-resolution failed) → D6's order for an unknown
-    organization (tenant-count memory, else the end prompt). Never raises.
+    organization (tenant-count memory, else the end prompt). ``closing`` set
+    → no snapshot (nothing to REFER to). A suspended tenant's call emits
+    ``tenant.suspended_call`` here — the one place the dispatcher and the
+    reconciler share. Never raises.
     """
     from api.services.pipecat.livekit_dispatcher import UNRESOLVED
 
+    if closing == "suspended" and room_name.startswith(DEFAULT_ROOM_PREFIX):
+        from api.services.pipecat import livekit_answer
+
+        # No caller number (livekit-dispatch〈停用租戶的來電〉). Log-only when
+        # the prompt can play; paged when the call will be deleted unanswered.
+        call_events.emit(
+            TENANT_SUSPENDED_CALL_EVENT,
+            room_name=room_name,
+            reason=reason,
+            organization_id=getattr(resolved, "organization_id", None),
+            stage=(
+                SUSPENDED_STAGE_ANSWER
+                if livekit_answer.prompt_available(livekit_answer.SUSPENDED_PROMPT)
+                else SUSPENDED_STAGE_UNAVAILABLE
+            ),
+        )
     settings = None
-    if not end_only:
+    if closing is None:
         from api.services.ccp.tenant_settings import (
             settings_for_resolved,
             snapshot_for_unresolved,
@@ -518,8 +552,50 @@ async def dispatch_safetynet(
         workflow_run_id,
         lk,
         settings=settings,
-        end_only=end_only,
+        closing=closing,
     )
+
+
+async def _suspended_exit(room_name: str, reason: str, lk) -> None:
+    """A suspended tenant's call (mt-s1-tenant-settings D8): answer, play the
+    "service suspended" prompt, delete the room. No run exists, so no
+    safetynet events and no call outcome — ``tenant.suspended_call`` is the
+    record. Prompt or answering participant unavailable → the room is deleted
+    unanswered (486), an explicit end all the same (C4). Never raises."""
+    from api.services.pipecat import livekit_answer
+    from api.services.pipecat.livekit_cold_transfer import (
+        livekit_api,
+        wait_for_sip_participant,
+    )
+
+    try:
+        async with livekit_api(lk) as client:
+            identity = None
+            if livekit_answer.prompt_available(livekit_answer.SUSPENDED_PROMPT):
+                identity = await wait_for_sip_participant(room_name, lk=client)
+            if identity is None:
+                await delete_room(room_name, client)
+                return
+            exit_ = await answer_then_exit(
+                room_name,
+                client=client,
+                identity=identity,
+                destination=None,
+                reason=reason,
+                closing_prompt=livekit_answer.SUSPENDED_PROMPT,
+            )
+            if exit_.kind not in ("ended", "caller_left"):
+                logger.warning(
+                    f"suspended prompt not played in {room_name} "
+                    f"(stage={exit_.stage}); room deleted"
+                )
+    except Exception as e:
+        logger.exception(f"suspended-tenant exit failed for {room_name}: {e}")
+        try:
+            async with livekit_api(lk) as client:
+                await delete_room(room_name, client)
+        except Exception as e2:
+            logger.error(f"suspended exit last-resort delete failed: {e2}")
 
 
 async def midcall_safetynet(
@@ -1208,13 +1284,13 @@ async def reconcile_undispatched_rooms(
             resolved = await livekit_dispatcher.reresolve_did(
                 room_name, attributes, resolver
             )
-            end_reason = livekit_dispatcher.end_only_reason(resolved)
+            closing = livekit_dispatcher.closing_for(resolved)
             await dispatch_safetynet(
                 room_name,
                 "undispatched",
                 None,
                 resolved,
-                end_only=end_reason is not None,
+                closing=closing[1] if closing else None,
                 lk=client,
             )
         except BaseException:

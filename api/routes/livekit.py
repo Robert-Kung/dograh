@@ -38,6 +38,7 @@ from api.services.pipecat.livekit_did_mapping import (
     ensure_livekit_did_mapping,
 )
 from api.services.pipecat.livekit_dispatcher import (
+    Closing,
     Unresolved,
     handle_webhook_event,
     record_webhook_rejected,
@@ -59,7 +60,7 @@ async def _fallback(
     workflow_run_id: int | None,
     resolved: ResolvedDid | Unresolved | None,
     *,
-    end_only: bool = False,
+    closing: Closing | None = None,
 ):
     # C4: never silent — REFER the caller to the resolved tenant's fallback
     # queue, or end the call explicitly. Runs in the background: the safetynet
@@ -68,7 +69,7 @@ async def _fallback(
 
     return spawn(
         dispatch_safetynet(
-            room_name, reason, workflow_run_id, resolved, end_only=end_only
+            room_name, reason, workflow_run_id, resolved, closing=closing
         )
     )
 

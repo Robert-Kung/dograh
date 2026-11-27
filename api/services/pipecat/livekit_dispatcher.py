@@ -20,7 +20,7 @@ import asyncio
 import os
 import re
 import time
-from typing import Awaitable, Callable, Optional, Protocol
+from typing import Awaitable, Callable, Literal, Optional, Protocol
 
 from loguru import logger
 
@@ -78,11 +78,16 @@ class Unresolved:
 UNRESOLVED = Unresolved()
 
 
+Closing = Literal["end", "suspended"]
+"""How a call that must not be REFERred ends: answered, the end prompt or the
+"service suspended" prompt, then the room is deleted."""
+
+
 class Fallback(Protocol):
     """C4 exit for a call no agent will take: REFER to the fallback queue of
     the tenant ``resolved`` names (None → the first tenant;
-    mt-s1-tenant-settings D7), or — ``end_only`` — answer, play the end prompt
-    and end."""
+    mt-s1-tenant-settings D7), or — ``closing`` set — answer, play that
+    closing prompt and end."""
 
     def __call__(
         self,
@@ -91,32 +96,36 @@ class Fallback(Protocol):
         workflow_run_id: Optional[int],
         resolved: "ResolvedDid | Unresolved | None",
         *,
-        end_only: bool = False,
+        closing: Optional[Closing] = None,
     ) -> Awaitable[None]: ...
 
 
-def end_only_reason(resolved: "ResolvedDid | Unresolved | None") -> Optional[str]:
-    """Why this call must end without a REFER, or None to proceed as before.
+def closing_for(
+    resolved: "ResolvedDid | Unresolved | None",
+) -> Optional[tuple[str, Closing]]:
+    """``(reason, closing)`` when this call must end without a REFER, or None
+    to proceed as before.
 
     Dispatch time only, once the DID resolved (review gate S2/R4, user ruling
-    2026-11-25): a suspended tenant's call ends here (tenant-isolation
-    〈租戶狀態〉; mt-s1-tenant-settings section 7 replaces it with the "service
-    suspended" prompt), and so does another organization's unmapped number
-    (tenant-isolation〈來電號碼解析租戶〉: 播結束提示、不 REFER). Every other
-    fallback REFERs to the resolved tenant's own queue (mt-s1-tenant-settings
-    D7). An unset first tenant counts as "not the first tenant".
+    2026-11-25): a suspended tenant's call hears the "service suspended"
+    prompt (livekit-dispatch〈停用租戶的來電〉, mt-s1-tenant-settings D8),
+    another organization's unmapped number the end prompt (tenant-isolation
+    〈來電號碼解析租戶〉: 播結束提示、不 REFER). Every other fallback REFERs to
+    the resolved tenant's own queue (mt-s1-tenant-settings D7). An unset first
+    tenant counts as "not the first tenant". ``UNRESOLVED`` (the status
+    lookup failed) is treated as active (D8).
     """
     if not isinstance(resolved, ResolvedDid):
         return None
     from api.services.ccp.tenants import SUSPENDED, first_tenant_organization_id
 
     if resolved.tenant_status == SUSPENDED:
-        return "tenant_suspended"
+        return "tenant_suspended", "suspended"
     if (
         not resolved.mapped
         and resolved.organization_id != first_tenant_organization_id()
     ):
-        return "unmapped_did_other_org"
+        return "unmapped_did_other_org", "end"
     return None
 
 
@@ -365,13 +374,13 @@ async def dispatch_livekit_call(
             resolved = known["resolved"]
         else:
             resolved = await reresolve_did(room_name, sip_attributes, resolver)
-        end_reason = end_only_reason(resolved)
+        closing = closing_for(resolved)
         await fallback(
             room_name,
             "dispatch_error",
             None,
             resolved,
-            end_only=end_reason is not None,
+            closing=closing[1] if closing else None,
         )
         handed_off = True
     finally:
@@ -411,9 +420,10 @@ async def _dispatch(
     if known is not None:
         known["resolved"] = resolved
     # Before capacity admission: no run, no slot (tenant-isolation〈租戶狀態〉).
-    end_reason = end_only_reason(resolved)
-    if end_reason is not None:
-        await fallback(room_name, end_reason, None, resolved, end_only=True)
+    closing = closing_for(resolved)
+    if closing is not None:
+        reason, how = closing
+        await fallback(room_name, reason, None, resolved, closing=how)
         return True
     if resolved is None or not resolved.mapped:
         await fallback(room_name, "unmapped_did", None, resolved)
