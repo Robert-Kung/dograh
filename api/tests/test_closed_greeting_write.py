@@ -11,11 +11,13 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from api.services.workflow.dto import (
     CLOSED_GREETING_MAX_CHARS,
+    ReactFlowDTO,
     closed_greeting_problems,
 )
 from api.services.workflow.node_specs import all_specs
@@ -52,6 +54,24 @@ def test_node_spec_describes_both_fields_without_defaults():
     assert "播完掛斷" in action.options[1].label
     for phrase in ("照原工作流繼續", "按 0", "發布會被拒"):
         assert phrase in action.description
+    # review IR3: realtime assistants keep their opening (spec〈realtime 助理暫不
+    # 套用打烊開場〉) — the help text must not promise a synthesized greeting.
+    for prop in (text, action):
+        assert "暫不套用" in prop.description
+        assert "合成音" not in prop.description
+    assert action.placeholder == "（未選：照常答）"
+
+
+@pytest.mark.parametrize("value", [123, ["a"], True], ids=["int", "list", "bool"])
+def test_non_text_values_read_as_unset_and_do_not_break_the_definition(value):
+    # review IR2: run_pipeline parses the definition with ReactFlowDTO; one
+    # odd value must not stop every call to the assistant from starting.
+    dto = ReactFlowDTO.model_validate(
+        _definition(closed_greeting=value, closed_action=value)
+    )
+    start = dto.nodes[0].data
+    assert start.closed_greeting is None
+    assert start.closed_action is None
 
 
 # ── closed_greeting_problems ──────────────────────────────────────────────
@@ -209,3 +229,100 @@ async def test_valid_values_pass_save_validate_and_publish(
     assert data["closed_action"] == "hangup"
     assert validated.status_code == 200, validated.text
     assert published.status_code == 200, published.text
+
+
+async def test_create_from_definition_gets_the_publish_check(
+    test_client_factory, db_session
+):
+    # review IR2: /create/definition stores the definition as published.
+    user, _ = await _workflow(db_session, "create", CLEAN)
+
+    async with test_client_factory(user) as client:
+        refused = await client.post(
+            "/api/v1/workflow/create/definition",
+            json={
+                "name": "Closed create",
+                "workflow_definition": _definition(closed_action="hangup"),
+            },
+        )
+        created = await client.post(
+            "/api/v1/workflow/create/definition",
+            json={
+                "name": "Closed create ok",
+                "workflow_definition": _definition(
+                    closed_greeting="今日公休", closed_action="hangup"
+                ),
+            },
+        )
+
+    assert refused.status_code == 422, refused.text
+    assert _closed_errors(refused) == [
+        ("data.closed_action", "播完掛斷需要填打烊開場文字")
+    ]
+    assert created.status_code == 200, created.text
+
+
+# ── MCP tools (review IR2) ────────────────────────────────────────────────
+
+
+def _mcp_user() -> MagicMock:
+    user = MagicMock()
+    user.id = 1
+    user.selected_organization_id = 1
+    return user
+
+
+async def test_mcp_create_workflow_gets_the_publish_check():
+    from api.mcp_server.tools.create_workflow import create_workflow
+
+    payload = _definition(closed_action="hangup")
+    module = "api.mcp_server.tools.create_workflow"
+    with (
+        patch(
+            f"{module}.authenticate_mcp_request", AsyncMock(return_value=_mcp_user())
+        ),
+        patch(
+            f"{module}.parse_code",
+            AsyncMock(
+                return_value={"ok": True, "workflowName": "c", "workflow": payload}
+            ),
+        ),
+        patch(f"{module}.reconcile_positions", return_value=payload),
+        patch(f"{module}.db_client.create_workflow", AsyncMock()) as create_mock,
+    ):
+        result = await create_workflow(code="ignored")
+
+    assert result["created"] is False
+    assert result["error_code"] == "validation_error"
+    assert "播完掛斷需要填打烊開場文字" in result["error"]
+    create_mock.assert_not_awaited()
+
+
+async def test_mcp_save_workflow_gets_the_draft_check():
+    from api.mcp_server.tools.save_workflow import save_workflow
+
+    payload = _definition(closed_greeting="字" * 201)
+    module = "api.mcp_server.tools.save_workflow"
+    workflow = MagicMock()
+    workflow.name = "Closed"
+    with (
+        patch(
+            f"{module}.authenticate_mcp_request", AsyncMock(return_value=_mcp_user())
+        ),
+        patch(f"{module}.db_client.get_workflow", AsyncMock(return_value=workflow)),
+        patch(
+            f"{module}.parse_code",
+            AsyncMock(
+                return_value={"ok": True, "workflowName": "", "workflow": payload}
+            ),
+        ),
+        patch(f"{module}._previous_workflow_json", AsyncMock(return_value=None)),
+        patch(f"{module}.reconcile_positions", return_value=payload),
+        patch(f"{module}.db_client.save_workflow_draft", AsyncMock()) as save_mock,
+    ):
+        result = await save_workflow(workflow_id=7, code="ignored")
+
+    assert result["saved"] is False
+    assert result["error_code"] == "validation_error"
+    assert "打烊開場文字超過 200 字（目前 201 字）" in result["error"]
+    save_mock.assert_not_awaited()

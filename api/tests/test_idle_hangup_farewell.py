@@ -918,7 +918,15 @@ async def test_the_forced_end_still_cancels_when_its_bookkeeping_fails(monkeypat
         "api.services.pipecat.livekit_call_events.delete_room_at_run_end",
         AsyncMock(),
     ):
-        await farewell._force_idle_end_after_deadline(engine, end_task, "room-x", 7)
+        await farewell.force_end_after_deadline(
+            engine,
+            end_task,
+            "room-x",
+            7,
+            reason=farewell._IDLE_REASON,
+            stalled_reason="idle_end_stalled",
+            deadline=farewell.IDLE_END_DEADLINE_SECONDS,
+        )
 
     await asyncio.wait({end_task})
     assert end_task.cancelled()

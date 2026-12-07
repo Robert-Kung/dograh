@@ -331,10 +331,11 @@ class _ToolDocumentRefsMixin(BaseModel):
             "display_name": "Closed-hours Greeting（打烊開場文字）",
             "description": (
                 "打烊判定：主控台公休／例外日優先，其次轉真人工具的週表；沒有週表"
-                "只看主控台。打烊時以本段取代上方的開場文字或預錄開場（Gemini Live "
-                "改播合成音；其他 realtime 模型不保證逐字念出）。按字面念出，不套用 "
-                "{{變數}}。未填時先念「目前為非營業時間。」再接原開場。只套用於電話"
-                "來電，網頁試撥與文字測試不套用。最多 200 字。"
+                "只看主控台。打烊時以本段取代上方的開場文字或預錄開場。按字面念出，"
+                "不套用 {{變數}}。未填時先念「目前為非營業時間。」再接原開場。只套用"
+                "於電話來電，網頁試撥與文字測試不套用。realtime／語音對語音模型（如 "
+                "Gemini Live）的助理暫不套用：打烊時照原開場，選播完掛斷也不會掛斷。"
+                "最多 200 字。"
             ),
             "placeholder": "未填時：打烊播「目前為非營業時間。」後接原開場",
             "editor": "textarea",
@@ -346,8 +347,10 @@ class _ToolDocumentRefsMixin(BaseModel):
                 "照常答：念完後照原工作流繼續對話，來電者要轉真人時依轉真人工具的"
                 "非營業設定。播完掛斷：念完直接結束通話，念的期間來電者說話不會被"
                 "回應，按 0 仍會依轉真人工具的非營業設定處理；打烊開場文字未填時"
-                "不生效（發布會被拒）。未選視為照常答。"
+                "不生效（發布會被拒）。未選視為照常答。realtime／語音對語音模型（如 "
+                "Gemini Live）的助理暫不套用：打烊時照原開場，選播完掛斷也不會掛斷。"
             ),
+            "placeholder": "（未選：照常答）",
             "options": [
                 PropertyOption(value="answer", label="Answer as usual（照常答 FAQ）"),
                 PropertyOption(value="hangup", label="Play then hang up（播完掛斷）"),
@@ -392,6 +395,14 @@ class StartCallNodeData(
     closed_action: Optional[str] = spec_field(
         default=None, ui_type=PropertyType.options
     )
+
+    @field_validator("closed_greeting", "closed_action", mode="before")
+    @classmethod
+    def _non_text_reads_as_unset(cls, value):
+        # review IR2: a non-string value that got past the write checks must
+        # not make the whole definition fail to parse — no call to this
+        # assistant could start. It reads as unset, as the runtime guard does.
+        return value if value is None or isinstance(value, str) else None
 
 
 @node_spec(

@@ -193,6 +193,8 @@ class OpeningCheck:
                 f"for {self._room_name}; opening as in hours"
             )
             return False
+        if self._task.cancelled():
+            return False
         return self._task.result() is True
 
 
@@ -273,6 +275,9 @@ async def speak_and_wait(
         )
         if yielded():
             return _Played.YIELDED
+        if outcome is PlaybackOutcome.ABORTED and state.tts_unavailable:
+            # TTS went down during the notice: the text would not play either.
+            return _Played.TTS_UNAVAILABLE
         if outcome is not PlaybackOutcome.PLAYED:
             return _Played.NOTICE_UNCONFIRMED
 
@@ -407,7 +412,9 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         logger.warning(f"closed-hours default sentence failed: {type(e).__name__}")
         played = _Played.PLAYBACK_STALLED
     finally:
-        engine.set_mute_pipeline(False)
+        if not engine.is_call_disposed():
+            # A call already ending stays muted: nobody is left to answer.
+            engine.set_mute_pipeline(False)
     if played == _Played.YIELDED:
         # Pressed 0 (or the call is ending): that path owns what comes next.
         return
@@ -426,8 +433,10 @@ async def play_closed_and_hang_up(
     caller is muted. It yields for good — unmuting and handing held-back
     triggers to the watchdog — when a transfer starts or the call is already
     ending. A text that did not play is reported and the call goes on: TTS
-    errors go to the safetynet, the rest answer as usual. No path here ends
-    the call without the text having played.
+    errors, a start timeout and a stalled playback go to the safetynet (TTS
+    counts as down); a flow error, or a notice that could not be confirmed,
+    answers as usual. No path here ends the call without the text having
+    played.
     """
     state = exits.state
     watchdog = exits.watchdog
@@ -446,6 +455,13 @@ async def play_closed_and_hang_up(
         engine.set_mute_pipeline(False)
         watchdog.replay_dropped_trigger()
 
+    def let_go_on_cancel() -> None:
+        # The handler is being cancelled (the run is shutting down): no
+        # trigger is handed back to a call that is over.
+        state.closed_end_in_progress = False
+        if not engine.is_call_disposed():
+            engine.set_mute_pipeline(False)
+
     watchdog.begin_idle_end()
     state.closed_end_in_progress = True
     engine.set_mute_pipeline(True)
@@ -462,7 +478,7 @@ async def play_closed_and_hang_up(
         logger.warning(f"closed-hours hang-up flow failed: {type(e).__name__}")
         played = "flow_error"
     except BaseException:
-        give_back()
+        let_go_on_cancel()
         raise
 
     # From here to the end below nothing may await before the decision.
@@ -484,7 +500,13 @@ async def play_closed_and_hang_up(
             elapsed_ms=int((time.monotonic() - started) * 1000),
         )
         give_back()
-        if played == _Played.NOTICE_UNCONFIRMED:
+        if played in (_Played.START_TIMEOUT, _Played.PLAYBACK_STALLED):
+            # A text that did not start or stalled means TTS is down: the
+            # caller would hear nothing from "answer as usual". Hand the call
+            # to the safetynet the way a fixed prompt's timeout does
+            # (CallFailureState.play_bounded, the idle farewell) — C4.
+            watchdog.report_tts_unavailable(f"closed greeting {played}")
+        elif played == _Played.NOTICE_UNCONFIRMED:
             # The text was never queued: say it, then answer as usual.
             await _queue_text(engine, text)
         return

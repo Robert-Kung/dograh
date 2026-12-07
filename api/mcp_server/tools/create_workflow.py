@@ -32,7 +32,7 @@ from api.mcp_server.auth import authenticate_mcp_request
 from api.mcp_server.tracing import traced_tool
 from api.mcp_server.ts_bridge import TsBridgeError, parse_code
 from api.services.posthog_client import capture_event
-from api.services.workflow.dto import ReactFlowDTO
+from api.services.workflow.dto import ReactFlowDTO, closed_greeting_problems
 from api.services.workflow.layout import reconcile_positions
 from api.services.workflow.trigger_paths import (
     extract_trigger_paths,
@@ -124,6 +124,14 @@ async def create_workflow(code: str) -> dict[str, Any]:
         return _error_result(
             "validation_error",
             "\n".join(issue.message for issue in trigger_path_issues),
+        )
+
+    # 1c. Closed-hours opening settings (r3b-closed-greeting review IR2):
+    # this creates v1 as published, so the publish-time check applies.
+    closed_errors = closed_greeting_problems(payload, publishing=True)
+    if closed_errors:
+        return _error_result(
+            "validation_error", "\n".join(e["message"] for e in closed_errors)
         )
 
     # 2. Pydantic shape check (defence in depth — parser is spec-driven).

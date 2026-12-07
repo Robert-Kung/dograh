@@ -14,7 +14,7 @@ queued after the bot-speech mark is taken, the start node is set, then
 Design E5's race cases: (a) the text is written out in full before the
 EndFrame; (a2) notice and text both in full; (b) the caller speaking does not
 cut it and gets no reply; (c) no interruption before it; (d1) TTS silent → start
-timeout, event, answer as usual; (d2) TTS error mid-text → event, the safetynet
+timeout, event, the safetynet transfers (review IR1); (d2) TTS error mid-text → event, the safetynet
 gets the error back, the closed flow does not end the call; (d3) STT error
 mid-text → no transfer while it plays, full text, then the end; (e1) press 0,
 after-hours back to AI → no end, unmuted, the AI answers; (e2) press 0, REFER
@@ -373,13 +373,22 @@ async def test_c_no_interruption_goes_out_ahead_of_the_text(exits, events):
     assert recording.ended
 
 
-async def test_d1_a_silent_tts_is_reported_and_the_call_answers_as_usual(exits, events):
+async def test_d1_a_silent_tts_is_reported_and_the_safetynet_transfers(exits, events):
     call = await _call(
         tts=_tts(mode="hang"), closed_greeting=CLOSED, closed_action="hangup"
     )
+    loop = asyncio.get_running_loop()
+    times = {}
 
     async def script(call):
         await _open(call)
+        times["opened"] = loop.time()
+        # The mock TTS stays stuck, so the transfer's EndFrame never gets
+        # through; end the run once it REFERred (or the bound ran out).
+        deadline = loop.time() + 5
+        while not exits.refers and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+        times["refer"] = loop.time()
         await _hang_up(call)
 
     recording = await _run(call, script)
@@ -387,10 +396,14 @@ async def test_d1_a_silent_tts_is_reported_and_the_call_answers_as_usual(exits, 
     (unplayed,) = events.named(cg.UNPLAYED_EVENT)
     assert unplayed["reason"] == "start_timeout"
     assert unplayed["elapsed_ms"] >= START_TIMEOUT * 1000
-    assert _end_reasons(recording) == []  # the closed flow did not end it
-    assert call.engine._mute_pipeline is False
+    # review IR1: TTS counts as down and the safetynet takes the call —
+    # "answer as usual" would leave the caller in silence (no reply is owed
+    # at the opening, so the silence monitor never arms).
+    assert call.failure_exits.state.tts_unavailable is True
+    assert exits.refers == [(ROOM, FALLBACK)]
+    assert times["refer"] - times["opened"] < 2.0
+    assert END_CALL not in _end_reasons(recording)  # the closed flow did not end it
     assert call.failure_exits.state.closed_end_in_progress is False
-    assert exits.refers == []
 
 
 async def test_d2_a_tts_error_goes_to_the_safetynet_not_to_a_hangup(exits, events):

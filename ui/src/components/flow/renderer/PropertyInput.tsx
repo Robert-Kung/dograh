@@ -1,4 +1,5 @@
 import { PlusIcon, Trash2Icon } from "lucide-react";
+import { useId } from "react";
 
 import type {
     DocumentResponseSchema,
@@ -152,9 +153,14 @@ function StackedLabel({
     );
 }
 
-/** ids tying a control to its label, description and (optional) counter. */
-function controlIds(spec: PropertySpec) {
-    const id = `prop-${spec.name}`;
+/**
+ * ids tying a control to its label, description and (optional) counter.
+ * From useId(), not the property name: a fixed_collection repeats the same
+ * sub-property names on every row (and they can match the node's own
+ * fields), so name-based ids would collide.
+ */
+function useControlIds(spec: PropertySpec) {
+    const id = `prop-${spec.name}-${useId()}`;
     return {
         id,
         descriptionId: spec.description ? `${id}-description` : undefined,
@@ -173,7 +179,7 @@ interface WidgetProps {
 function StringWidget({ spec, value, onChange }: WidgetProps) {
     const v = (value as string | undefined) ?? "";
     const isMultiline = spec.editor === "textarea";
-    const { id, descriptionId, counterId } = controlIds(spec);
+    const { id, descriptionId, counterId } = useControlIds(spec);
     // Counted in code points ([...v]), the way the server's len() counts —
     // .length would count an emoji as two. Over the limit is shown, never
     // cut: the server refuses the save and says why.
@@ -207,7 +213,6 @@ function StringWidget({ spec, value, onChange }: WidgetProps) {
             {limit !== null && (
                 <p
                     id={counterId}
-                    aria-live="polite"
                     className={`text-xs text-right ${
                         over ? "text-destructive font-medium" : "text-muted-foreground"
                     }`}
@@ -215,6 +220,12 @@ function StringWidget({ spec, value, onChange }: WidgetProps) {
                     {count} / {limit}
                     {over && ` — 超過 ${count - limit} 字`}
                 </p>
+            )}
+            {limit !== null && (
+                // Announced only when crossing the limit, not on every keystroke.
+                <span className="sr-only" aria-live="polite">
+                    {over ? `超過 ${limit} 字上限` : ""}
+                </span>
             )}
         </div>
     );
@@ -244,10 +255,11 @@ function NumberWidget({ spec, value, onChange }: WidgetProps) {
 
 function BooleanWidget({ spec, value, onChange }: WidgetProps) {
     const v = !!value;
+    const { id } = useControlIds(spec);
     return (
         <div className="flex items-center space-x-2">
-            <Switch id={`prop-${spec.name}`} checked={v} onCheckedChange={onChange} />
-            <Label htmlFor={`prop-${spec.name}`}>{spec.display_name}</Label>
+            <Switch id={id} checked={v} onCheckedChange={onChange} />
+            <Label htmlFor={id}>{spec.display_name}</Label>
             {spec.description && (
                 <Label className="text-xs text-muted-foreground ml-2">
                     {spec.description}
@@ -258,7 +270,11 @@ function BooleanWidget({ spec, value, onChange }: WidgetProps) {
 }
 
 function OptionsWidget({ spec, value, onChange }: WidgetProps) {
-    const { id, descriptionId } = controlIds(spec);
+    const { id, descriptionId } = useControlIds(spec);
+    // An optional field with no default whose spec names the unset choice
+    // (placeholder) offers it, so a value once picked can be taken back to
+    // null. Opt-in: other option fields render as before.
+    const unsettable = !spec.required && spec.default == null && !!spec.placeholder;
     return (
         <div className="grid gap-2">
             <StackedLabel spec={spec} htmlFor={id} descriptionId={descriptionId} />
@@ -269,10 +285,15 @@ function OptionsWidget({ spec, value, onChange }: WidgetProps) {
                 value={(value as string | number | undefined) ?? ""}
                 onChange={(e) => {
                     const raw = e.target.value;
+                    if (unsettable && raw === "") {
+                        onChange(null);
+                        return;
+                    }
                     const opt = spec.options?.find((o) => String(o.value) === raw);
                     onChange(opt?.value ?? raw);
                 }}
             >
+                {unsettable && <option value="">{spec.placeholder}</option>}
                 {spec.options?.map((o) => (
                     <option key={String(o.value)} value={String(o.value)}>
                         {o.label}

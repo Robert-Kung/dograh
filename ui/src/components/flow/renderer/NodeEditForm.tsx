@@ -1,7 +1,8 @@
-import { useCallback } from "react";
+import { Fragment, useCallback } from "react";
 
 import type { NodeSpec } from "@/client/types.gen";
 
+import { closedActionHint } from "./closedGreeting";
 import { evaluateDisplayOptions } from "./displayOptions";
 import { PropertyInput, type RendererContext } from "./PropertyInput";
 
@@ -30,18 +31,26 @@ export function NodeEditForm({ spec, values, onChange, context }: NodeEditFormPr
         [values, onChange],
     );
 
+    const hint = closedActionHint(values);
+
     return (
         <div className="grid gap-3">
             {spec.properties
                 .filter((p) => evaluateDisplayOptions(p.display_options, values))
                 .map((p) => (
-                    <PropertyInput
-                        key={p.name}
-                        spec={p}
-                        value={values[p.name]}
-                        onChange={(v) => setProp(p.name, v)}
-                        context={context}
-                    />
+                    <Fragment key={p.name}>
+                        <PropertyInput
+                            spec={p}
+                            value={values[p.name]}
+                            onChange={(v) => setProp(p.name, v)}
+                            context={context}
+                        />
+                        {p.name === "closed_action" && hint && (
+                            <p role="status" className="text-xs text-destructive">
+                                {hint}
+                            </p>
+                        )}
+                    </Fragment>
                 ))}
         </div>
     );

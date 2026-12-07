@@ -430,6 +430,11 @@ async def create_workflow(
     instance_errors = _node_instance_validation_errors(workflow_definition)
     if instance_errors:
         raise _validation_errors_http_exception(instance_errors)
+    # r3b-closed-greeting (review IR2): this stores the definition as the
+    # published version, so it gets the publish-time check.
+    closed_errors = closed_greeting_problems(workflow_definition, publishing=True)
+    if closed_errors:
+        raise _validation_errors_http_exception(closed_errors)
 
     # Validate trigger path uniqueness BEFORE creating the workflow so we
     # don't leave an orphaned workflow record when the trigger conflicts.

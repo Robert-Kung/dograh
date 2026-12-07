@@ -431,6 +431,20 @@ async def test_a_stuck_lookup_does_not_hold_the_opening(monkeypatch):
     check._task.cancel()
 
 
+async def test_a_cancelled_lookup_reads_as_open(monkeypatch):
+    """review IR12: result() of a cancelled task raises CancelledError."""
+
+    async def stuck(config, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ho, "console_override", stuck)
+    check = cg.OpeningCheck(_engine(_tool_config()), now=AFTER_HOURS)
+    check._task.cancel()
+    await asyncio.sleep(0)
+    assert check._task.cancelled()
+    assert await check.closed() is False
+
+
 async def test_stopping_the_wait_leaves_the_shared_lookup_running(monkeypatch, console):
     """The transfer verdict sharing the lookup still gets the late "closed"."""
     monkeypatch.setattr(cg, "opening_wait_budget", lambda health: 0.05)

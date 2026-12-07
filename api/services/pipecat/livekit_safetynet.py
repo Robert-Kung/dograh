@@ -929,6 +929,14 @@ class SafetynetWatchdog(BaseObserver):
 
         spawn(_run())
 
+    def report_tts_unavailable(self, why: str) -> None:
+        """A fixed text never played: TTS counts as down and the safetynet
+        takes the call (r3b-closed-greeting review IR1). Same reason as a TTS
+        ErrorFrame, so the exit skips its own prompt and goes to the fallback.
+        """
+        self.state.mark_tts_unavailable(why)
+        self._fire("tts_error")
+
     def begin_idle_end(self) -> None:
         """An idle hangup (or closed-hours hang-up) starts: forget triggers dropped during an earlier
         one (review round 2 R3). A hangup that a press-0 transfer took over

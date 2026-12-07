@@ -235,21 +235,6 @@ async def end_call_bounded(
         logger.error(f"call end failed for {room_name}: {end_task.exception()!r}")
 
 
-async def _force_idle_end_after_deadline(
-    engine, end_task: asyncio.Task, room_name: str, workflow_run_id: Optional[int]
-) -> None:
-    """:func:`force_end_after_deadline` with the idle hangup's reason and bound."""
-    await force_end_after_deadline(
-        engine,
-        end_task,
-        room_name,
-        workflow_run_id,
-        reason=_IDLE_REASON,
-        stalled_reason="idle_end_stalled",
-        deadline=IDLE_END_DEADLINE_SECONDS,
-    )
-
-
 async def force_end_after_deadline(
     engine,
     end_task: asyncio.Task,
@@ -287,7 +272,9 @@ async def force_end_after_deadline(
         await delete_room_at_run_end(room_name, workflow_run_id)
     except Exception as e:
         # The cancel below is what ends the run; it must not depend on these.
-        logger.exception(f"idle forced end bookkeeping failed for {room_name}: {e}")
+        logger.exception(
+            f"forced end bookkeeping failed for {room_name} ({stalled_reason}): {e}"
+        )
     try:
         # Both ways in: the worker's push queue when no EndFrame was queued
         # yet (the stuck extraction), straight into the pipeline when one was
@@ -296,4 +283,4 @@ async def force_end_after_deadline(
         await task.cancel(reason=cancel_reason)
         await task._pipeline.queue_frame(CancelFrame(reason=cancel_reason))
     except Exception as e:
-        logger.warning(f"idle forced cancel failed for {room_name}: {e}")
+        logger.warning(f"forced cancel failed for {room_name} ({stalled_reason}): {e}")

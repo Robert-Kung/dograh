@@ -362,6 +362,65 @@ async def test_a_call_already_ending_is_left_to_its_end(events):
     await exits.watchdog.stop()
 
 
+async def test_tts_down_during_the_notice_is_reported_as_such_and_not_retried(events):
+    """review IR7: the notice wait was aborted because TTS went down."""
+    engine = _engine()
+    exits = _exits_with_watchdog()
+    exits.state.mark_tts_unavailable("TTS error during the notice")
+
+    await cg.play_closed_and_hang_up(
+        engine, exits, TEXT, cg.NoticeMark(queued=True, started_mark=0)
+    )
+
+    ((event, fields),) = events
+    assert event == cg.UNPLAYED_EVENT and fields["reason"] == "tts_unavailable"
+    assert [e for e in engine.log if e[0] in ("speak", "end")] == []
+    assert exits.state.closed_end_in_progress is False
+    await exits.watchdog.stop()
+
+
+async def test_a_call_ending_during_the_default_sentence_stays_muted(events):
+    """review IR4: nobody is left to answer; the opening does not follow."""
+    engine = _engine(greeting=("text", "您好"))
+    engine.is_call_disposed = lambda: True
+    exits = _exits_with_watchdog()
+
+    await cg.queue_closed_opening(
+        engine, cg.OpeningSettings(None, "answer"), exits=exits
+    )
+
+    assert ("mute", True) in engine.log
+    assert ("mute", False) not in engine.log
+    assert ("opening", "start") not in engine.log
+    await exits.watchdog.stop()
+
+
+async def test_a_cancelled_hangup_clears_its_flag_and_replays_nothing(events):
+    """review IR5: cancelled with the run — no trigger to a call that is over."""
+    fired = []
+
+    async def on_fatal(reason):
+        fired.append(reason)
+
+    engine = _engine()
+    state = CallFailureState(playback_start_timeout=5, playback_gap_timeout=5)
+    watchdog = SafetynetWatchdog(on_fatal=on_fatal, state=state, poll_seconds=999)
+    exits = types.SimpleNamespace(state=state, watchdog=watchdog)
+
+    flow = asyncio.create_task(cg.play_closed_and_hang_up(engine, exits, TEXT))
+    await asyncio.sleep(0.05)
+    watchdog._fire("llm_error")  # held back while the closed flow owns the exit
+    flow.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await flow
+    await asyncio.sleep(0.01)
+
+    assert state.closed_end_in_progress is False
+    assert fired == []
+    assert engine.log[-1] == ("mute", False)  # the call itself is not ending
+    await watchdog.stop()
+
+
 # ── 3.3 the exit owner ────────────────────────────────────────────────────
 
 
