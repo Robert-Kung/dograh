@@ -900,15 +900,23 @@ class SafetynetWatchdog(BaseObserver):
     def _fire(self, reason: str) -> None:
         if self._fired:
             return
-        if self.state.idle_end_in_progress:
+        if self.state.idle_end_in_progress or self.state.closed_end_in_progress:
             # ccp idle-hangup-farewell D4: the idle hangup owns the call's
             # exit and bounds it itself. Dropped before ``_fired`` so the
             # watchdog is still armed if the caller speaks up and the call
             # goes on; nobody spoke, so there is no one to transfer.
             # Once per reason: the silence monitor comes back every tick.
+            # r3b-closed-greeting E5: the closed-hours play-then-hang-up owns
+            # the exit the same way (every trigger, STT errors included) and
+            # hands what it held back to replay_dropped_trigger when it lets go.
             if reason not in self._dropped_logged:
                 self._dropped_logged.append(reason)
-                logger.info(f"safetynet trigger dropped during idle hangup: {reason}")
+                owner = (
+                    "idle hangup"
+                    if self.state.idle_end_in_progress
+                    else "closed-hours hang-up"
+                )
+                logger.info(f"safetynet trigger dropped during {owner}: {reason}")
             return
         self._fired = True
         self._disarm()
@@ -922,7 +930,7 @@ class SafetynetWatchdog(BaseObserver):
         spawn(_run())
 
     def begin_idle_end(self) -> None:
-        """An idle hangup starts: forget triggers dropped during an earlier
+        """An idle hangup (or closed-hours hang-up) starts: forget triggers dropped during an earlier
         one (review round 2 R3). A hangup that a press-0 transfer took over
         never replays what it dropped, and that must not fire when a later,
         unrelated hangup is called off."""
@@ -1062,6 +1070,7 @@ class LiveKitFailureExits:
 
         self._workflow_run = workflow_run
         self._stt = stt
+        self.is_realtime = is_realtime
         self.state: Optional[CallFailureState] = None
         self.watchdog: Optional[SafetynetWatchdog] = None
         if (

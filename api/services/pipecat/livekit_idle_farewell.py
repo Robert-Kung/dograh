@@ -189,17 +189,76 @@ async def end_idle_call(engine, exits, *, resume: Callable[[], None]) -> None:
             workflow_run_id=workflow_run_id,
             elapsed_ms=int((time.monotonic() - started) * 1000),
         )
-    end_task = asyncio.create_task(engine.end_call_with_reason(_IDLE_REASON))
-    spawn(_force_idle_end_after_deadline(engine, end_task, room_name, workflow_run_id))
+    await end_call_bounded(
+        engine,
+        _IDLE_REASON,
+        room_name=room_name,
+        workflow_run_id=workflow_run_id,
+        stalled_reason="idle_end_stalled",
+        deadline=IDLE_END_DEADLINE_SECONDS,
+    )
+
+
+async def end_call_bounded(
+    engine,
+    reason: str,
+    *,
+    room_name: str,
+    workflow_run_id: Optional[int],
+    stalled_reason: str,
+    deadline: float,
+) -> None:
+    """End the call gracefully, and for certain within ``deadline`` (C4).
+
+    Shared by the idle hangup and the closed-hours play-then-hang-up
+    (r3b-closed-greeting E5): ``end_call_with_reason`` first runs a variable
+    extraction with no timeout, and its ``EndFrame`` can queue behind a stuck
+    TTS. Past the deadline :func:`force_end_after_deadline` ends the run and
+    reports ``safetynet.end_forced`` with ``stalled_reason``.
+    """
+    end_task = asyncio.create_task(engine.end_call_with_reason(reason))
+    spawn(
+        force_end_after_deadline(
+            engine,
+            end_task,
+            room_name,
+            workflow_run_id,
+            reason=reason,
+            stalled_reason=stalled_reason,
+            deadline=deadline,
+        )
+    )
     # wait(), not await: the deadline cancels end_task, and that must not
     # read as this handler being cancelled.
     await asyncio.wait({end_task})
     if not end_task.cancelled() and end_task.exception() is not None:
-        logger.error(f"idle end failed for {room_name}: {end_task.exception()!r}")
+        logger.error(f"call end failed for {room_name}: {end_task.exception()!r}")
 
 
 async def _force_idle_end_after_deadline(
     engine, end_task: asyncio.Task, room_name: str, workflow_run_id: Optional[int]
+) -> None:
+    """:func:`force_end_after_deadline` with the idle hangup's reason and bound."""
+    await force_end_after_deadline(
+        engine,
+        end_task,
+        room_name,
+        workflow_run_id,
+        reason=_IDLE_REASON,
+        stalled_reason="idle_end_stalled",
+        deadline=IDLE_END_DEADLINE_SECONDS,
+    )
+
+
+async def force_end_after_deadline(
+    engine,
+    end_task: asyncio.Task,
+    room_name: str,
+    workflow_run_id: Optional[int],
+    *,
+    reason: str,
+    stalled_reason: str,
+    deadline: float,
 ) -> None:
     """End the call when the graceful end has not finished in time (C4).
 
@@ -208,7 +267,7 @@ async def _force_idle_end_after_deadline(
     awaiting it never returns either, and the worker's cleanup waits for the
     handler — a ``CancelFrame`` alone would not end the run.
     """
-    await asyncio.sleep(IDLE_END_DEADLINE_SECONDS)
+    await asyncio.sleep(deadline)
     task = getattr(engine, "task", None)
     if task is None or task.has_finished():
         return
@@ -216,11 +275,11 @@ async def _force_idle_end_after_deadline(
     try:
         # The cancel lands between "disposed" and "EndFrame queued":
         # end_call_with_reason cannot be called again to finish the job.
-        engine.record_call_disposition(_IDLE_REASON)
+        engine.record_call_disposition(reason)
         sn.log_event(
             sn.SAFETYNET_END_FORCED_EVENT,
             room_name=room_name,
-            reason="idle_end_stalled",
+            reason=stalled_reason,
             workflow_run_id=workflow_run_id,
         )
         from api.services.pipecat.livekit_call_events import delete_room_at_run_end
@@ -233,7 +292,8 @@ async def _force_idle_end_after_deadline(
         # Both ways in: the worker's push queue when no EndFrame was queued
         # yet (the stuck extraction), straight into the pipeline when one was
         # and is itself what blocks that queue (a stuck TTS).
-        await task.cancel(reason="idle_end_deadline")
-        await task._pipeline.queue_frame(CancelFrame(reason="idle_end_deadline"))
+        cancel_reason = stalled_reason.replace("_stalled", "_deadline")
+        await task.cancel(reason=cancel_reason)
+        await task._pipeline.queue_frame(CancelFrame(reason=cancel_reason))
     except Exception as e:
         logger.warning(f"idle forced cancel failed for {room_name}: {e}")

@@ -333,8 +333,14 @@ async def build_idle_call(
     tts: Optional[MockTTSService] = None,
     idle_timeout: float = IDLE_TIMEOUT,
     is_realtime: bool = False,
+    press0_config: Optional[dict] = None,
 ) -> IdleCall:
-    """Assemble the call the way ``_run_pipeline_impl`` does, around mocks."""
+    """Assemble the call the way ``_run_pipeline_impl`` does, around mocks.
+
+    ``press0_config``: a transfer tool config; with it the real press-0 gate
+    sits where the transport input hands frames on (after :class:`Caller`,
+    which stands in for the input), so a test can press 0.
+    """
     workflow_run = workflow_run if workflow_run is not None else livekit_run()
     livekit = workflow_run.mode == WorkflowRunMode.LIVEKIT.value
     recording = Recording()
@@ -434,10 +440,22 @@ async def build_idle_call(
             SafetynetLLMGate(failure_exits.state),
         ]
     caller = Caller()
+    gate = []
+    if press0_config is not None:
+        from api.services.pipecat.press0_gate import Press0Gate
+
+        gate = [
+            Press0Gate(
+                engine,
+                room_name=(workflow_run.initial_context or {}).get("room_name"),
+                config=press0_config,
+            )
+        ]
     pipeline = Pipeline(
         [
             transport.input(),
             caller,
+            *gate,
             user_aggregator,
             *llm_stage,
             EmptyLLMTurnFallbackProcessor(),

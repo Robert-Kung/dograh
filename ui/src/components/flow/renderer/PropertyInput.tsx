@@ -126,18 +126,40 @@ export function PropertyInput({ spec, value, onChange, context }: PropertyInputP
 
 // ─── Layout helpers ──────────────────────────────────────────────────────
 
-function StackedLabel({ spec }: { spec: PropertySpec }) {
+function StackedLabel({
+    spec,
+    htmlFor,
+    descriptionId,
+}: {
+    spec: PropertySpec;
+    /** id of the control this label names (clicking the label focuses it). */
+    htmlFor?: string;
+    /** id given to the description, for the control's aria-describedby. */
+    descriptionId?: string;
+}) {
     return (
         <>
-            <Label>
+            <Label htmlFor={htmlFor}>
                 {spec.display_name}
                 {spec.required && <span className="text-destructive ml-1">*</span>}
             </Label>
             {spec.description && (
-                <Label className="text-xs text-muted-foreground">{spec.description}</Label>
+                <Label id={descriptionId} className="text-xs text-muted-foreground">
+                    {spec.description}
+                </Label>
             )}
         </>
     );
+}
+
+/** ids tying a control to its label, description and (optional) counter. */
+function controlIds(spec: PropertySpec) {
+    const id = `prop-${spec.name}`;
+    return {
+        id,
+        descriptionId: spec.description ? `${id}-description` : undefined,
+        counterId: `${id}-count`,
+    };
 }
 
 // ─── Widgets ─────────────────────────────────────────────────────────────
@@ -151,23 +173,48 @@ interface WidgetProps {
 function StringWidget({ spec, value, onChange }: WidgetProps) {
     const v = (value as string | undefined) ?? "";
     const isMultiline = spec.editor === "textarea";
+    const { id, descriptionId, counterId } = controlIds(spec);
+    // Counted in code points ([...v]), the way the server's len() counts —
+    // .length would count an emoji as two. Over the limit is shown, never
+    // cut: the server refuses the save and says why.
+    const limit = spec.max_length ?? null;
+    const count = [...v].length;
+    const over = limit !== null && count > limit;
+    const describedBy =
+        [descriptionId, limit !== null ? counterId : undefined]
+            .filter(Boolean)
+            .join(" ") || undefined;
+    const controlProps = {
+        id,
+        value: v,
+        placeholder: spec.placeholder ?? undefined,
+        "aria-describedby": describedBy,
+        "aria-invalid": over || undefined,
+    };
     return (
         <div className="grid gap-2">
-            <StackedLabel spec={spec} />
+            <StackedLabel spec={spec} htmlFor={id} descriptionId={descriptionId} />
             {isMultiline ? (
                 <Textarea
-                    value={v}
+                    {...controlProps}
                     onChange={(e) => onChange(e.target.value)}
-                    placeholder={spec.placeholder ?? undefined}
                     className="min-h-[80px] max-h-[200px] resize-none"
                     style={{ overflowY: "auto" }}
                 />
             ) : (
-                <Input
-                    value={v}
-                    onChange={(e) => onChange(e.target.value)}
-                    placeholder={spec.placeholder ?? undefined}
-                />
+                <Input {...controlProps} onChange={(e) => onChange(e.target.value)} />
+            )}
+            {limit !== null && (
+                <p
+                    id={counterId}
+                    aria-live="polite"
+                    className={`text-xs text-right ${
+                        over ? "text-destructive font-medium" : "text-muted-foreground"
+                    }`}
+                >
+                    {count} / {limit}
+                    {over && ` — 超過 ${count - limit} 字`}
+                </p>
             )}
         </div>
     );
@@ -211,10 +258,13 @@ function BooleanWidget({ spec, value, onChange }: WidgetProps) {
 }
 
 function OptionsWidget({ spec, value, onChange }: WidgetProps) {
+    const { id, descriptionId } = controlIds(spec);
     return (
         <div className="grid gap-2">
-            <StackedLabel spec={spec} />
+            <StackedLabel spec={spec} htmlFor={id} descriptionId={descriptionId} />
             <select
+                id={id}
+                aria-describedby={descriptionId}
                 className="border rounded-md p-2 text-sm bg-background"
                 value={(value as string | number | undefined) ?? ""}
                 onChange={(e) => {

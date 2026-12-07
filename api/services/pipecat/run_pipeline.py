@@ -1201,6 +1201,7 @@ async def _run_pipeline_impl(
             integration_runtime_sessions=integration_runtime_sessions,
             consent_gate=consent_gate,
             safetynet_watchdog=failure_exits.watchdog,
+            failure_exits=failure_exits,
         )
 
         register_audio_data_handler(

@@ -15,7 +15,10 @@ from loguru import logger
 
 from api.enums import WorkflowRunMode
 from api.services.pipecat.empty_llm_turn_fallback import CallerBargeInFrame
-from api.services.pipecat.livekit_transfer_flow import execute_cold_transfer
+from api.services.pipecat.livekit_transfer_flow import (
+    execute_cold_transfer,
+    note_transfer_attempt,
+)
 from api.services.pipecat.transfer_call_config import (
     transfer_config_defective,
     transfer_tool_absent,
@@ -86,6 +89,10 @@ class Press0Gate(FrameProcessor):
             logger.debug("press-0 within debounce window; ignoring repeat")
             return
         self._last_trigger = now
+        # Before the interruption below: the BotStopped it causes must not be
+        # read as "the closed greeting played" by a play-then-hang-up waiting
+        # on it (r3b-closed-greeting E5 / N4).
+        note_transfer_attempt(self._engine)
 
         # Barge-in: stop any in-flight TTS before transferring (avoid overlap).
         # Mark it first so the empty-turn fallback skips the LLM turn the
@@ -152,6 +159,12 @@ async def resolve_press0_gate(engine, workflow_run) -> Press0Gate | None:
 
     room_name = (workflow_run.initial_context or {}).get("room_name")
     transfer_config = await engine.resolve_transfer_call_config()
+    # The opening's business-hours check reuses this one lookup
+    # (r3b-closed-greeting E3): no second lookup, no second event.
+    engine._setup_transfer_config = (
+        transfer_config,
+        getattr(engine, "transfer_config_lookup_failed", False) is True,
+    )
 
     if transfer_config is None and getattr(
         engine, "transfer_config_lookup_failed", False

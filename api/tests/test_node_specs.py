@@ -231,6 +231,8 @@ def test_all_registered_node_models_inherit_base_node_data():
                 "pre_call_fetch_enabled",
                 "pre_call_fetch_url",
                 "pre_call_fetch_credential_uuid",
+                "closed_greeting",
+                "closed_action",
             ],
         ),
         (

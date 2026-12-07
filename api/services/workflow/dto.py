@@ -9,6 +9,7 @@ from api.services.integrations import (
 from api.services.integrations import (
     get_node_data_model as get_integration_node_data_model,
 )
+from api.services.workflow.errors import ItemKind, WorkflowError
 from api.services.workflow.node_data import BaseNodeData
 from api.services.workflow.node_specs._base import (
     DisplayOptions,
@@ -20,6 +21,12 @@ from api.services.workflow.node_specs._base import (
 )
 from api.services.workflow.node_specs.constants import DEFAULT_QA_SYSTEM_PROMPT
 from api.services.workflow.node_specs.model_spec import node_spec, spec_field
+
+# r3b-closed-greeting: the start node's closed-hours settings. One source for
+# the write-side check (closed_greeting_problems), the editor's counter
+# (spec max_length) and the runtime guard (services/pipecat/closed_greeting).
+CLOSED_GREETING_MAX_CHARS = 200
+CLOSED_ACTIONS = ("answer", "hangup")
 
 
 class NodeType(str, Enum):
@@ -220,6 +227,8 @@ class _ToolDocumentRefsMixin(BaseModel):
         "pre_call_fetch_enabled",
         "pre_call_fetch_url",
         "pre_call_fetch_credential_uuid",
+        "closed_greeting",
+        "closed_action",
     ),
     field_overrides={
         "name": {
@@ -315,6 +324,35 @@ class _ToolDocumentRefsMixin(BaseModel):
             "llm_hint": "Credential UUID from `list_credentials`.",
             "display_options": DisplayOptions(show={"pre_call_fetch_enabled": [True]}),
         },
+        # r3b-closed-greeting E1: no spec_default on either — unset stays null
+        # (= the default sentence / answer as usual), so opening the node in
+        # the editor does not write a value that drifts from version control.
+        "closed_greeting": {
+            "display_name": "Closed-hours Greeting（打烊開場文字）",
+            "description": (
+                "打烊判定：主控台公休／例外日優先，其次轉真人工具的週表；沒有週表"
+                "只看主控台。打烊時以本段取代上方的開場文字或預錄開場（Gemini Live "
+                "改播合成音；其他 realtime 模型不保證逐字念出）。按字面念出，不套用 "
+                "{{變數}}。未填時先念「目前為非營業時間。」再接原開場。只套用於電話"
+                "來電，網頁試撥與文字測試不套用。最多 200 字。"
+            ),
+            "placeholder": "未填時：打烊播「目前為非營業時間。」後接原開場",
+            "editor": "textarea",
+            "max_length": CLOSED_GREETING_MAX_CHARS,
+        },
+        "closed_action": {
+            "display_name": "Closed-hours Action（打烊時行為）",
+            "description": (
+                "照常答：念完後照原工作流繼續對話，來電者要轉真人時依轉真人工具的"
+                "非營業設定。播完掛斷：念完直接結束通話，念的期間來電者說話不會被"
+                "回應，按 0 仍會依轉真人工具的非營業設定處理；打烊開場文字未填時"
+                "不生效（發布會被拒）。未選視為照常答。"
+            ),
+            "options": [
+                PropertyOption(value="answer", label="Answer as usual（照常答 FAQ）"),
+                PropertyOption(value="hangup", label="Play then hang up（播完掛斷）"),
+            ],
+        },
     },
 )
 class StartCallNodeData(
@@ -343,6 +381,16 @@ class StartCallNodeData(
     )
     pre_call_fetch_credential_uuid: Optional[str] = spec_field(
         default=None, ui_type=PropertyType.credential_ref
+    )
+    # Deliberately loose types (E1.1): length and value are checked where the
+    # definition is written (closed_greeting_problems), never here — a call
+    # built from a draft holding an older, longer value must not fail to
+    # start; the runtime reads both as untrusted (closed_greeting).
+    closed_greeting: Optional[str] = spec_field(
+        default=None, ui_type=PropertyType.string
+    )
+    closed_action: Optional[str] = spec_field(
+        default=None, ui_type=PropertyType.options
     )
 
 
@@ -1125,3 +1173,66 @@ def _sanitize_edge(edge):
         return edge
     allowed = EdgeDataDTO.model_fields.keys()
     return {**edge, "data": {k: v for k, v in raw_data.items() if k in allowed}}
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Closed-hours opening settings: write-side checks (r3b-closed-greeting E1.1)
+# ─────────────────────────────────────────────────────────────────────────
+
+
+def closed_greeting_problems(
+    workflow_definition: dict | None, *, publishing: bool = False
+) -> list[WorkflowError]:
+    """The start nodes' closed-hours settings that may not be written.
+
+    ``closed_greeting`` longer than :data:`CLOSED_GREETING_MAX_CHARS` code
+    points (Python ``len``, the editor counts the same way), or not text;
+    ``closed_action`` outside :data:`CLOSED_ACTIONS`. ``publishing`` also
+    refuses ``hangup`` with a blank text: there would be nothing to play
+    before hanging up (drafts may still hold it). Messages name the field in
+    Chinese. Never raises on a malformed definition.
+    """
+    problems: list[WorkflowError] = []
+    nodes = (workflow_definition or {}).get("nodes")
+    if not isinstance(nodes, list):
+        return problems
+    for node in nodes:
+        if not isinstance(node, dict) or node.get("type") != NodeType.startNode.value:
+            continue
+        data = node.get("data")
+        if not isinstance(data, dict):
+            continue
+        node_id = node.get("id") if isinstance(node.get("id"), str) else None
+        text = data.get("closed_greeting")
+        action = data.get("closed_action")
+
+        def problem(field: str, message: str) -> None:
+            problems.append(
+                WorkflowError(
+                    kind=ItemKind.node,
+                    id=node_id,
+                    field=f"data.{field}",
+                    message=message,
+                )
+            )
+
+        if text is not None and not isinstance(text, str):
+            problem("closed_greeting", "打烊開場文字必須是文字")
+        elif isinstance(text, str) and len(text) > CLOSED_GREETING_MAX_CHARS:
+            problem(
+                "closed_greeting",
+                f"打烊開場文字超過 {CLOSED_GREETING_MAX_CHARS} 字"
+                f"（目前 {len(text)} 字）",
+            )
+        if action is not None and action not in CLOSED_ACTIONS:
+            problem(
+                "closed_action",
+                "打烊時行為只能是「照常答 FAQ」或「播完掛斷」",
+            )
+        if (
+            publishing
+            and action == "hangup"
+            and not (isinstance(text, str) and text.strip())
+        ):
+            problem("closed_action", "播完掛斷需要填打烊開場文字")
+    return problems

@@ -32,6 +32,9 @@ export type FlowNodeData = {
     pre_call_fetch_enabled?: boolean;
     pre_call_fetch_url?: string;
     pre_call_fetch_credential_uuid?: string;
+    // Closed-hours opening (StartCall only, r3b-closed-greeting); null = unset
+    closed_greeting?: string | null;
+    closed_action?: 'answer' | 'hangup' | null;
     // Trigger node specific
     trigger_path?: string;
     // Webhook node specific

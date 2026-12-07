@@ -105,6 +105,14 @@ export interface StartCall {
      * LLM hint: Credential UUID from `list_credentials`.
      */
     pre_call_fetch_credential_uuid?: string;
+    /**
+     * 打烊判定：主控台公休／例外日優先，其次轉真人工具的週表；沒有週表只看主控台。打烊時以本段取代上方的開場文字或預錄開場（Gemini Live 改播合成音；其他 realtime 模型不保證逐字念出）。按字面念出，不套用 {{變數}}。未填時先念「目前為非營業時間。」再接原開場。只套用於電話來電，網頁試撥與文字測試不套用。最多 200 字。
+     */
+    closed_greeting?: string;
+    /**
+     * 照常答：念完後照原工作流繼續對話，來電者要轉真人時依轉真人工具的非營業設定。播完掛斷：念完直接結束通話，念的期間來電者說話不會被回應，按 0 仍會依轉真人工具的非營業設定處理；打烊開場文字未填時不生效（發布會被拒）。未選視為照常答。
+     */
+    closed_action?: "answer" | "hangup";
 }
 
 /** Factory — sets `type` for you so you don't repeat the discriminator. */

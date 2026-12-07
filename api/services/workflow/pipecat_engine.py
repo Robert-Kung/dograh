@@ -176,6 +176,14 @@ class PipecatEngine:
         # branch, and consumers need this to say "lookup failed" rather than
         # "workflow choice" in their own not-installed line.
         self._transfer_config_lookup_failed = False
+        # The transfer config resolved once at call setup (resolve_press0_gate
+        # writes it) and whether that lookup failed; the opening's business-hours check
+        # reuses it instead of looking up (and reporting) again
+        # (r3b-closed-greeting E3). None until noted.
+        self._setup_transfer_config: Optional[tuple[Optional[dict], bool]] = None
+        # Monotonic count of transfer attempts (press-0, voice tool,
+        # safetynet) — see livekit_transfer_flow.note_transfer_attempt.
+        self._transfer_attempts: int = 0
         # Lazily resolved caller E.164 for platform-bound params (None =
         # not yet resolved; "" = resolved to anonymous/unavailable).
         self._caller_e164_cache: Optional[str] = None
@@ -890,6 +898,28 @@ class PipecatEngine:
 
         return "none"
 
+    async def queue_closed_opening(self, *, exits=None, notice=None) -> None:
+        """Open out of hours with the start node's closed-hours settings.
+
+        LIVEKIT streaming calls only (r3b-closed-greeting E4/E5): the closed
+        text replaces the opening, or the default sentence plays out before
+        it; a ``hangup`` action ends the call once the text has played.
+        ``exits`` is the call's ``LiveKitFailureExits`` and ``notice`` the
+        recording notice's ``closed_greeting.NoticeMark``. Never raises past
+        the opening: see :mod:`closed_greeting`.
+        """
+        from api.services.pipecat import closed_greeting
+
+        settings = closed_greeting.opening_settings(
+            self.workflow.nodes.get(self.workflow.start_node_id)
+        )
+        await closed_greeting.queue_closed_opening(
+            self,
+            settings,
+            exits=exits,
+            notice=notice or closed_greeting.NoticeMark(),
+        )
+
     async def _open_realtime_after_recorded_greeting(
         self, transcript: Optional[str]
     ) -> None:
@@ -1253,6 +1283,17 @@ class PipecatEngine:
             return await self._transfer_config_unresolved(
                 f"lookup failed ({type(e).__name__})"
             )
+
+    def setup_transfer_config(self) -> tuple[Optional[dict], bool]:
+        """``(config, lookup_failed)`` from call setup, never looked up again.
+
+        Not noted yet reads as a failed lookup: a LIVEKIT run always resolves
+        it while the pipeline is built (``resolve_press0_gate``), so the
+        opening never runs ahead of it.
+        """
+        if self._setup_transfer_config is None:
+            return None, True
+        return self._setup_transfer_config
 
     async def _transfer_config_unresolved(self, why: str) -> None:
         """Report an unresolvable transfer config and degrade to ``None``.

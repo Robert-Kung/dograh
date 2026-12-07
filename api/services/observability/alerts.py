@@ -121,6 +121,13 @@ WINDOWED_EVENTS = {
     # gate fell back to the weekly schedule. Failures are cached one TTL, so a
     # queue outage emits once per TTL — one summary, not one page per call.
     "hours.override_unavailable",
+    # r3b-closed-greeting E7: the closed-hours text did not play, or the
+    # Gemini Live synthesis was unavailable. Neither ends the call (it answers
+    # as usual, or the safetynet takes a TTS error), so one occurrence is not
+    # an unexplained hangup; repetition is the signal. greeting.closed_applied
+    # is in neither set: a structured log line only.
+    "greeting.closed_unplayed",
+    "greeting.closed_synth_failed",
 }
 
 _redis = None
