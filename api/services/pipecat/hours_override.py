@@ -55,8 +55,12 @@ _STATES = {"open", "closed", "none"}
 
 # derived url -> (expires_at_monotonic, verdict); verdict None == no opinion
 _cache: dict[str, tuple[float, str | None]] = {}
-# hours.override_unconfigured is a deployment defect: one event per process.
-_unconfigured_sent = False
+# derived url -> the in-flight lookup's future (single-flight): concurrent
+# verdicts on a cache miss share one probe and one failure event.
+_inflight: dict[str, asyncio.Future] = {}
+# hours.override_unconfigured is a deployment defect: one event per process
+# per reason (``unconfigured`` and ``path_mismatch`` are different defects).
+_unconfigured_sent: set[str] = set()
 
 
 class OverrideProbeFailed(Exception):
@@ -99,7 +103,11 @@ async def _http_probe(url: str, token: str, timeout: float, *, transport=None) -
     :class:`OverrideProbeFailed`. ``transport`` is a test seam."""
     import httpx
 
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    # identity only: a compressed answer would be inflated past the byte cap
+    # by the client before we could count it, so it is refused instead.
+    headers = {"Accept-Encoding": "identity"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     try:
         async with (
             httpx.AsyncClient(
@@ -112,6 +120,9 @@ async def _http_probe(url: str, token: str, timeout: float, *, transport=None) -
                 raise OverrideProbeFailed("http_status")
             content_type = response.headers.get("content-type", "").lower()
             if "application/json" not in content_type:
+                raise OverrideProbeFailed("bad_response")
+            encoding = response.headers.get("content-encoding", "").strip().lower()
+            if encoding and encoding != "identity":
                 raise OverrideProbeFailed("bad_response")
             body = bytearray()
             async for chunk in response.aiter_bytes():
@@ -156,10 +167,9 @@ def _report_unconfigured(reason: str) -> None:
     name would make the once-per-process alert text say which call, which is
     noise. ``room_name`` stays None so the alert text is stable.
     """
-    global _unconfigured_sent
-    if _unconfigured_sent:
+    if reason in _unconfigured_sent:
         return
-    _unconfigured_sent = True
+    _unconfigured_sent.add(reason)
     event = "hours.override_unconfigured"
     fields = {"room_name": None, "reason": reason}
     logger.bind(call_event=event, **fields).error(
@@ -218,6 +228,33 @@ async def console_override(
     if cached is not None and cached[0] > now:
         return cached[1]
 
+    pending = _inflight.get(url)
+    if pending is not None and not pending.done():
+        # Someone is already asking: share that answer (one probe, one event).
+        return await asyncio.shield(pending)
+    leader = asyncio.get_running_loop().create_future()
+    _inflight[url] = leader
+    verdict: str | None = None
+    try:
+        verdict = await _lookup(url, token, timeout, ttl, now, room_name, probe)
+        return verdict
+    finally:
+        # A cancelled leader still releases its followers (no opinion).
+        if not leader.done():
+            leader.set_result(verdict)
+        if _inflight.get(url) is leader:
+            del _inflight[url]
+
+
+async def _lookup(
+    url: str,
+    token: str,
+    timeout: float,
+    ttl: float,
+    now: float,
+    room_name: str,
+    probe: Callable[[str, str, float], Awaitable[str]] | None,
+) -> str | None:
     # host:port only — never the path, query or anything before an ``@``.
     where = _log_target(url)
     verdict: str | None
@@ -242,7 +279,8 @@ async def console_override(
 
 
 def reset_cache() -> None:
-    """Test hook: forget cached verdicts and the once-per-process flag."""
-    global _unconfigured_sent
+    """Test hook: forget cached verdicts, in-flight lookups and the
+    once-per-process flags."""
     _cache.clear()
-    _unconfigured_sent = False
+    _inflight.clear()
+    _unconfigured_sent.clear()

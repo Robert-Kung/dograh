@@ -526,3 +526,129 @@ async def test_redirect_through_lookup_falls_back_with_event(events):
 
     assert await ho.console_override(_config(), room_name="r", probe=probe) is None
     assert events[0][1]["reason"] == "http_status"
+
+
+# --- review round 2: encoding, single-flight, per-reason flag -----------------
+
+
+async def test_http_probe_asks_for_identity_encoding():
+    seen = {}
+
+    def handler(request):
+        seen["accept_encoding"] = request.headers.get("accept-encoding")
+        return _json_response({"state": "none"})
+
+    assert (
+        await ho._http_probe(DERIVED, TOKEN, 0.5, transport=_transport(handler))
+        == "none"
+    )
+    assert seen["accept_encoding"] == "identity"
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "br", "deflate", "x-unknown"])
+async def test_http_probe_refuses_encoded_body(encoding):
+    import gzip
+    import zlib
+
+    raw = json.dumps({"state": "closed"}).encode()
+    # a validly encoded body: the refusal is the header check, not a decode error
+    body = {"gzip": gzip.compress, "deflate": zlib.compress}.get(encoding, bytes)(raw)
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "application/json", "content-encoding": encoding},
+        )
+
+    with pytest.raises(ho.OverrideProbeFailed) as e:
+        await ho._http_probe(DERIVED, TOKEN, 0.5, transport=_transport(handler))
+    assert e.value.reason == "bad_response"
+
+
+async def test_http_probe_accepts_explicit_identity_encoding():
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=json.dumps({"state": "open"}).encode(),
+            headers={
+                "content-type": "application/json",
+                "content-encoding": "identity",
+            },
+        )
+
+    assert (
+        await ho._http_probe(DERIVED, TOKEN, 0.5, transport=_transport(handler))
+        == "open"
+    )
+
+
+async def test_concurrent_lookups_share_one_probe():
+    calls = []
+    gate = asyncio.Event()
+
+    async def slow(url, token, timeout):
+        calls.append(url)
+        await gate.wait()
+        return "closed"
+
+    tasks = [
+        asyncio.create_task(
+            ho.console_override(_config(), room_name=f"r{i}", probe=slow)
+        )
+        for i in range(5)
+    ]
+    for _ in range(5):
+        await asyncio.sleep(0)
+    gate.set()
+    assert await asyncio.gather(*tasks) == ["closed"] * 5
+    assert calls == [DERIVED]
+
+
+async def test_concurrent_failures_emit_one_event(events):
+    calls = []
+    gate = asyncio.Event()
+
+    async def failing(url, token, timeout):
+        calls.append(url)
+        await gate.wait()
+        raise ho.OverrideProbeFailed("http_status")
+
+    tasks = [
+        asyncio.create_task(
+            ho.console_override(_config(), room_name=f"r{i}", probe=failing)
+        )
+        for i in range(4)
+    ]
+    for _ in range(5):
+        await asyncio.sleep(0)
+    gate.set()
+    assert await asyncio.gather(*tasks) == [None] * 4
+    assert calls == [DERIVED]
+    assert [e for e, _ in events] == ["hours.override_unavailable"]
+
+
+async def test_cancelled_leader_releases_followers():
+    gate = asyncio.Event()
+
+    async def stuck(url, token, timeout):
+        await gate.wait()
+        return "closed"
+
+    leader = asyncio.create_task(ho.console_override(_config(), probe=stuck))
+    await asyncio.sleep(0)
+    follower = asyncio.create_task(ho.console_override(_config(), probe=stuck))
+    await asyncio.sleep(0)
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+    assert await asyncio.wait_for(follower, 1) is None
+    assert ho._inflight == {}
+
+
+async def test_unconfigured_flag_is_per_reason(notified):
+    await ho.console_override({"destination": "x"})
+    await ho.console_override({"queueHealthUrl": "http://queue:8080/health"})
+    await ho.console_override({"destination": "x"})
+    await ho.console_override({"queueHealthUrl": "http://queue:8080/health"})
+    assert [f["reason"] for _, f in notified] == ["unconfigured", "path_mismatch"]

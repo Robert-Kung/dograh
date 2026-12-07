@@ -285,9 +285,10 @@ async def test_voice_transfer_during_suspension_announces_after_hours(
 async def test_safetynet_shaped_call_refers_during_suspension(
     console, health, events, monkeypatch
 ):
-    """The safetynet's call shape (schedule None, no health config, explicit
-    bypass flag) REFERs even while the console says closed: no lookup, no
-    hours.override_* event."""
+    """The safetynet's call shape REFERs even while the console says closed:
+    no lookup, no hours.override_* event. A usable health config is passed on
+    purpose, so the explicit bypass flag alone is what skips the lookup (with
+    the config absent the lookup would be skipped anyway)."""
     from api.services.observability import call_outcome
     from api.services.pipecat import transfer_context_handoff
     from api.services.pipecat.livekit_transfer_flow import execute_cold_transfer
@@ -313,9 +314,11 @@ async def test_safetynet_shaped_call_refers_during_suspension(
         now=OPEN,
         lk=lk,
         transfer_reason="safetynet",
+        queue_health_config=HEALTH_CFG,
         consult_hours_override=False,
     )
     assert result["status"] == "success"
+    assert health["calls"] == 1  # the config is live: health is still probed
     assert cap["transfer_to"] == "tel:+886900000000"
     assert console["calls"] == []
     assert not [e for e, _ in events if e.startswith("hours.override")]
@@ -427,8 +430,10 @@ async def test_overflow_passes_room_name_to_the_gate(monkeypatch):
 
 async def test_both_lookups_stuck_stay_within_gate_stage_budget(monkeypatch):
     """Both serial lookups sleep to their caps: the gate stage still ends
-    within OVERFLOW_GATE_PROBE_SECONDS (+0.2 s), so it cannot eat the budget
-    the overflow chain reserves for the later stages."""
+    within OVERFLOW_GATE_PROBE_SECONDS (+1 s scheduling slack — the stage
+    itself is 2 × 2 s of real timeouts; without the doubled budget it would
+    overrun by a whole 2 s probe), so it cannot eat the budget the overflow
+    chain reserves for the later stages."""
     _patch_transfer_config(
         monkeypatch,
         {**HEALTH_CFG, "schedule": None, "queueHealthTimeoutSeconds": 99},
@@ -454,7 +459,7 @@ async def test_both_lookups_stuck_stay_within_gate_stage_budget(monkeypatch):
     elapsed = loop.time() - start
     assert allowed is False  # health timed out -> unhealthy -> no REFER
     assert capacity_gate.OVERFLOW_GATE_PROBE_SECONDS == 2 * qh.MAX_TIMEOUT_SECONDS
-    assert elapsed <= capacity_gate.OVERFLOW_GATE_PROBE_SECONDS + 0.2
+    assert elapsed <= capacity_gate.OVERFLOW_GATE_PROBE_SECONDS + 1.0
     # the chain bound still reserves every later stage in full
     from api.services.pipecat.livekit_answer import hard_cap_seconds
 

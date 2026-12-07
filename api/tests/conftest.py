@@ -599,7 +599,7 @@ def _console_hours_override_stub(monkeypatch):
     """No test reaches the network for the console business-hours lookup
     (r3b-open-close-toggle). The default probe answers ``none`` — "no
     override", i.e. pre-r3b behavior — and the verdict cache plus the
-    once-per-process ``hours.override_unconfigured`` flag are reset on both
+    once-per-process ``hours.override_unconfigured`` flags (one per reason) are reset on both
     sides, so no test inherits another's cached verdict (session-scoped loop).
     Tests of the lookup itself inject their own probe or call ``_http_probe``.
     """
