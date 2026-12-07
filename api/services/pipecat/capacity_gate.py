@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from loguru import logger
 
 from api.services.observability import call_events
+from api.services.pipecat import queue_health
 from api.services.pipecat.livekit_transfer_flow import (
     TransferDecision,
     resolve_transfer_decision,
@@ -54,7 +55,10 @@ PREMIUM_RATE_PREFIXES = ("1900", "1976", "886204")
 # (answer-before-refer D5). REFER: livekit-api 1.2.1 treats a transfer as a
 # dial — client timeout = 30 s ring + 2 s; task 0.4 measured the server's 408
 # for an unresponsive REFER target at 30.0 s. Delete: the API's 10 s total.
-OVERFLOW_GATE_PROBE_SECONDS = 2.0
+# Gate: two serial lookups since r3b-open-close-toggle — the console
+# business-hours override, then queue health — each capped at the health
+# probe's hard timeout (design E4), so the stage bound is two of those.
+OVERFLOW_GATE_PROBE_SECONDS = 2 * queue_health.MAX_TIMEOUT_SECONDS
 OVERFLOW_POLL_SECONDS = 3.0
 OVERFLOW_REFER_SECONDS = 32.0
 OVERFLOW_DELETE_SECONDS = 10.0
@@ -279,7 +283,9 @@ def _workflow_graph(workflow):
     )
 
 
-async def _gate_allows(workflow_id: int, organization_id: int, now: datetime) -> bool:
+async def _gate_allows(
+    workflow_id: int, organization_id: int, now: datetime, *, room_name: str = ""
+) -> bool:
     """營運中 ∧ 隊列健康 — the same composed verdict ``execute_cold_transfer``
     uses (``resolve_transfer_decision``, single truth, security F7).
 
@@ -371,7 +377,7 @@ async def _gate_allows(workflow_id: int, organization_id: int, now: datetime) ->
     config = config or {}
 
     decision = await resolve_transfer_decision(
-        config.get("schedule"), None, now, config
+        config.get("schedule"), None, now, config, room_name=room_name
     )
     return decision is TransferDecision.REFER
 
@@ -429,7 +435,10 @@ async def capacity_overflow(
             if destination is None:
                 end_reason = "no_target"
             elif not await _gate_allows(
-                workflow_id, organization_id, now or datetime.now(timezone.utc)
+                workflow_id,
+                organization_id,
+                now or datetime.now(timezone.utc),
+                room_name=room_name,
             ):
                 destination, end_reason = None, "gate_closed"
             identity = await wait_for_sip_participant(room_name, lk=client)

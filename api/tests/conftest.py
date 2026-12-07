@@ -594,6 +594,26 @@ def _platform_enabled_set(monkeypatch):
     platform_scope.reset_cache()
 
 
+@pytest.fixture(autouse=True)
+def _console_hours_override_stub(monkeypatch):
+    """No test reaches the network for the console business-hours lookup
+    (r3b-open-close-toggle). The default probe answers ``none`` — "no
+    override", i.e. pre-r3b behavior — and the verdict cache plus the
+    once-per-process ``hours.override_unconfigured`` flags (one per reason) are reset on both
+    sides, so no test inherits another's cached verdict (session-scoped loop).
+    Tests of the lookup itself inject their own probe or call ``_http_probe``.
+    """
+    from api.services.pipecat import hours_override
+
+    async def _none(url, token, timeout):
+        return "none"
+
+    hours_override.reset_cache()
+    monkeypatch.setattr(hours_override, "_default_probe", _none)
+    yield
+    hours_override.reset_cache()
+
+
 # --- LIVEKIT call-exit fixtures ----------------------------------------------
 # Used by test_livekit_failure_exits and test_livekit_llm_stall_exits; the fakes
 # they build on are in api/tests/support/livekit_failure_fakes.py. Imports are

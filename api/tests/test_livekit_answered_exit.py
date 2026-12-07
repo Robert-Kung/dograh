@@ -516,7 +516,7 @@ async def test_reconcile_hand_off_answers(answer, log, events, monkeypatch):
 def gate(monkeypatch):
     verdict = {"open": True}
 
-    async def allows(workflow_id, user_id, now):
+    async def allows(workflow_id, user_id, now, *, room_name=""):
         return verdict["open"]
 
     monkeypatch.setattr(capacity_gate, "_gate_allows", allows)
@@ -658,12 +658,14 @@ async def test_overflow_same_did_sequential_not_poisoned(
 
 def test_overflow_timeout_is_derived_not_fixed(monkeypatch):
     """D5: gate + poll + answering hard cap + REFER (32 s) + delete — never
-    below the stages it bounds, and it grows with the prompts."""
+    below the stages it bounds, and it grows with the prompts. The gate stage
+    is 4 s since r3b-open-close-toggle: two serial lookups (console override,
+    queue health), each capped at 2 s."""
     from api.services.pipecat import livekit_answer as la
 
     monkeypatch.setattr(la, "_prompts", {})
     base = capacity_gate.overflow_action_timeout()
-    assert base == pytest.approx(2 + 3 + la.hard_cap_seconds() + 32 + 10)
+    assert base == pytest.approx(4 + 3 + la.hard_cap_seconds() + 32 + 10)
     pcm = b"\x00" * la.FRAME_BYTES * 50 * 3  # 3 s
     monkeypatch.setattr(la, "_prompts", {"transfer": pcm, "end": pcm})
     assert capacity_gate.overflow_action_timeout() == pytest.approx(base + 2 * (3 + 1))
@@ -694,7 +696,9 @@ async def test_gate_lookup_gets_a_node_graph_not_the_db_row(monkeypatch):
         ]
         return {"queueHealthUrl": "http://queue:8080/health"}
 
-    async def decide(schedule, alt, now, config):
+    async def decide(
+        schedule, alt, now, config, *, room_name="", consult_hours_override=True
+    ):
         seen["config"] = config
         return livekit_transfer_flow.TransferDecision.UNAVAILABLE
 

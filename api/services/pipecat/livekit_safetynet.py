@@ -549,6 +549,9 @@ async def midcall_safetynet(
             room_name=room_name,
             destination=destination,
             schedule=None,  # bypass the business-hours gate: back_to_ai is dead air here
+            # ... including the console's suspension / exception days: no
+            # lookup, no hours.override_* event (livekit-safetynet ADDED req).
+            consult_hours_override=False,
             before_refer=_before_refer,
             before_refer_bounded=True,  # play_bounded carries its own bound
             transfer_reason="safetynet",

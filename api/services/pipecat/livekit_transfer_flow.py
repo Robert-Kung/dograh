@@ -26,6 +26,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from enum import Enum
+from typing import Literal
 
 from api.services.pipecat.business_hours import is_open
 
@@ -105,17 +106,31 @@ async def resolve_transfer_decision(
     after_hours_action: str | None,
     now: datetime,
     queue_health_config: dict | None = None,
+    *,
+    room_name: str = "",
+    consult_hours_override: bool = True,
 ) -> TransferDecision:
     """The composed transfer gate: 排程 ∧ 隊列健康, in one place.
 
     Shared by ``execute_cold_transfer`` and the capacity overflow chain
-    (S-L9-SCALE F7) so the two verdicts can never drift. Schedule first: the
-    closed branches never read queue health, so a closed-hours call must not
-    pay the probe latency (review M1).
+    (S-L9-SCALE F7) so the two verdicts can never drift. The schedule
+    dimension is 主控台公休 > 主控台例外日 > 週表 (r3b-open-close-toggle): the
+    console override is fetched first (from the queue the health source points
+    at; any failure means "no opinion" and the weekly schedule decides), then
+    folded into :func:`plan_transfer`. The closed branches never read queue
+    health, so a closed-hours call must not pay the probe latency (review M1).
+
+    ``consult_hours_override=False`` is the explicit bypass for callers that
+    REFER regardless of hours (the safetynet): no console lookup, no event.
+    ``room_name`` only labels the lookup-failure event.
     """
+    from api.services.pipecat.hours_override import console_override
     from api.services.pipecat.queue_health import queue_is_healthy
 
-    decision = plan_transfer(schedule, after_hours_action, now)
+    override = None
+    if consult_hours_override:
+        override = await console_override(queue_health_config, room_name=room_name)
+    decision = plan_transfer(schedule, after_hours_action, now, override=override)
     if decision is TransferDecision.REFER and not await queue_is_healthy(
         queue_health_config
     ):
@@ -128,6 +143,7 @@ def plan_transfer(
     after_hours_action: str | None,
     now: datetime,
     queue_healthy: bool = True,
+    override: Literal["open", "closed"] | None = None,
 ) -> TransferDecision:
     """Decide the transfer branch: 排程 ∧ 隊列健康 (S-L5-QUEUE).
 
@@ -135,8 +151,18 @@ def plan_transfer(
     fall back to the default, C4). In hours but queue unhealthy -> UNAVAILABLE
     (independent handling, not after-hours). Staffing is deliberately not an
     input — zero-agent calls REFER and hit the queue's immediate overflow.
+
+    ``override`` is the console's verdict (``open``/``closed``) and replaces the
+    weekly schedule when given; ``None`` (no override, lookup failed or not
+    consulted) leaves the behavior exactly as before r3b-open-close-toggle.
     """
-    if is_open(schedule, now):
+    if override == "closed":
+        scheduled_open = False
+    elif override == "open":
+        scheduled_open = True
+    else:
+        scheduled_open = is_open(schedule, now)
+    if scheduled_open:
         return TransferDecision.REFER if queue_healthy else TransferDecision.UNAVAILABLE
 
     action = (
@@ -301,6 +327,7 @@ async def execute_cold_transfer(
     unavailable_announce_limit: int | None = None,
     play_dialtone: bool = False,
     before_refer_bounded: bool = False,
+    consult_hours_override: bool = True,
 ) -> dict:
     """Run the shared cold-transfer flow and return a structured result (never raises).
 
@@ -333,6 +360,9 @@ async def execute_cold_transfer(
         before_refer_bounded: ``before_refer`` bounds itself (the safetynet's
             playback-timed prompt); the settle bound then pauses while it runs,
             so a prompt cannot eat into the REFER's ring window.
+        consult_hours_override: Ask the console for its suspension / exception
+            verdict (see :mod:`hours_override`). The safetynet passes ``False``
+            explicitly — it REFERs regardless of hours.
     """
     if not valid_destination(destination):
         # Pre-flight failure never reaches _do_refer — emit here so a config
@@ -381,6 +411,8 @@ async def execute_cold_transfer(
             after_hours_action,
             now or datetime.now(timezone.utc),
             queue_health_config,
+            room_name=room_name,
+            consult_hours_override=consult_hours_override,
         )
 
         if decision is TransferDecision.UNAVAILABLE:
