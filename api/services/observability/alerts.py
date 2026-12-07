@@ -59,6 +59,11 @@ IMMEDIATE_EVENTS = {
     # validation and every engine-free exit is back to an unexplained hangup.
     "answer.failed",
     "answer.disabled",
+    # r3b-open-close-toggle: the console business-hours lookup URL cannot be
+    # derived from the queue health URL (unset, or path not ``…/internal/health``)
+    # — a deployment defect, emitted once per process at source, so a sliding
+    # window would never reach its threshold. Once-per-process here as well.
+    "hours.override_unconfigured",
 }
 
 # (event, stage) pairs that stay log-only although the event is immediate:
@@ -71,7 +76,10 @@ IMMEDIATE_EXEMPT = {("answer.failed", "caller_left")}
 # texts, so both still page once; a *new* problem pages again; the same
 # problem does not storm. A process restart (the only thing that changes the
 # mounts) resets the set naturally.
-IMMEDIATE_ONCE_PER_PROCESS = {"transfer.deploy_config_unverified"}
+IMMEDIATE_ONCE_PER_PROCESS = {
+    "transfer.deploy_config_unverified",
+    "hours.override_unconfigured",
+}
 _sent_once: set[str] = set()
 
 
@@ -109,6 +117,10 @@ WINDOWED_EVENTS = {
     # kb-service D4: an mcp tool refused by the fixed-definition check. It is
     # re-detected on every call, so windowed like transfer.config_rejected.
     "scope.restricted_tool_denied",
+    # r3b-open-close-toggle: the console business-hours lookup failed and the
+    # gate fell back to the weekly schedule. Failures are cached one TTL, so a
+    # queue outage emits once per TTL — one summary, not one page per call.
+    "hours.override_unavailable",
 }
 
 _redis = None
@@ -186,6 +198,8 @@ def _format(event: str, fields: dict) -> str:
         "active",
         "limit",
         "outcome",
+        # host:port of the queue a lookup failed against (hours.override_*)
+        "target",
     ):
         value = fields.get(key)
         if value is not None:

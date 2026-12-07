@@ -581,6 +581,38 @@ async def test_midcall_bypasses_business_hours(monkeypatch, events):
 
 
 @pytest.mark.asyncio
+async def test_midcall_skips_console_hours_override(monkeypatch, events):
+    """r3b-open-close-toggle: the bypass covers the console's suspension and
+    exception days — the safetynet passes the explicit flag (and still no
+    health config), so a fatal error during a suspension still REFERs."""
+    from api.services.pipecat import hours_override
+
+    monkeypatch.setenv("SAFETYNET_FALLBACK_QUEUE", "tel:+886900000000")
+    looked_up = []
+
+    async def closed(url, token, timeout):
+        looked_up.append(url)
+        return "closed"
+
+    monkeypatch.setattr(hours_override, "_default_probe", closed)
+    captured = _capture_execute(
+        monkeypatch, {"status": "success", "action": "transferred"}
+    )
+    engine, _, _ = _fake_engine()
+    await midcall_safetynet(
+        engine,
+        room_name="cs-+886912",
+        reason="fatal_error",
+        workflow_run_id=11,
+        state=engine.failure_state,
+    )
+    assert captured["consult_hours_override"] is False
+    assert captured.get("queue_health_config") is None
+    assert looked_up == []
+    assert not [e for e in events if e["event"].startswith("hours.override")]
+
+
+@pytest.mark.asyncio
 async def test_midcall_destination_falls_back_to_workflow_config(monkeypatch, events):
     monkeypatch.delenv("SAFETYNET_FALLBACK_QUEUE", raising=False)
     captured = _capture_execute(
