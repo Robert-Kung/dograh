@@ -37,6 +37,9 @@ import { useSidebar } from "@/components/ui/sidebar";
 // 違反 task 3.2b 的「停用是預設，移除是例外」。
 import { useCcpReadOnly } from "@/lib/ccp/access";
 import { ccpDisabledProps } from "@/lib/ccp/notice-bar";
+// customer-center-platform fork（母 repo editor-save-publish-fix D2）：發布與複製
+// 依伺服器回應呈現（SDK 遇錯不 throw，交給 sonner 的 promise 提示會把 422 報成成功）。
+import { runDuplicate, runPublish } from "@/lib/ccp/publish-result";
 
 interface WorkflowEditorHeaderProps {
     workflowName: string;
@@ -57,6 +60,8 @@ interface WorkflowEditorHeaderProps {
     onBackToDraft: () => void;
     hasDraft: boolean;
     onPublished: () => void;
+    /** customer-center-platform fork：發布被工作流驗證拒絕時，交出錯誤清單標示節點。 */
+    onPublishFailed?: (errors: WorkflowError[]) => void;
     renameWorkflow: (newName: string) => Promise<void>;
 }
 
@@ -75,6 +80,7 @@ export const WorkflowEditorHeader = ({
     onBackToDraft,
     hasDraft,
     onPublished,
+    onPublishFailed,
     workflowId,
     workflowUuid,
     renameWorkflow,
@@ -110,17 +116,17 @@ export const WorkflowEditorHeader = ({
     const handlePublish = async () => {
         if (publishing) return;
         setPublishing(true);
-        const promise = publishWorkflowApiV1WorkflowWorkflowIdPublishPost({
-            path: { workflow_id: workflowId },
-        });
-        toast.promise(promise, {
-            loading: "Publishing...",
-            success: "Workflow published successfully",
-            error: "Failed to publish workflow",
-        });
         try {
-            await promise;
-            onPublished();
+            await runPublish({
+                workflowId,
+                publish: () =>
+                    publishWorkflowApiV1WorkflowWorkflowIdPublishPost({
+                        path: { workflow_id: workflowId },
+                    }),
+                toast,
+                onPublished,
+                onPublishFailed,
+            });
         } finally {
             setPublishing(false);
         }
@@ -133,19 +139,16 @@ export const WorkflowEditorHeader = ({
     const handleDuplicate = async () => {
         if (duplicating) return;
         setDuplicating(true);
-        const promise = duplicateWorkflowEndpointApiV1WorkflowWorkflowIdDuplicatePost({
-            path: { workflow_id: workflowId },
-        });
-        toast.promise(promise, {
-            loading: "Duplicating workflow...",
-            success: "Workflow duplicated successfully",
-            error: "Failed to duplicate workflow",
-        });
         try {
-            const { data } = await promise;
-            if (data?.id) {
-                router.push(`/workflow/${data.id}`);
-            }
+            await runDuplicate({
+                workflowId,
+                duplicate: () =>
+                    duplicateWorkflowEndpointApiV1WorkflowWorkflowIdDuplicatePost({
+                        path: { workflow_id: workflowId },
+                    }),
+                toast,
+                onDuplicated: (id) => router.push(`/workflow/${id}`),
+            });
         } finally {
             setDuplicating(false);
         }
@@ -343,7 +346,7 @@ export const WorkflowEditorHeader = ({
                 >
                     <History className="w-4 h-4 text-gray-400" />
                     {activeVersionLabel && !isViewingHistoricalVersion && (
-                        <span className="text-sm text-gray-300">{activeVersionLabel}</span>
+                        <span className="text-sm text-gray-300" data-ccp-version-label>{activeVersionLabel}</span>
                     )}
                 </button>
 

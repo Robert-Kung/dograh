@@ -20,6 +20,7 @@ import {
 } from "@/client";
 import { NodeSpec, WorkflowError } from "@/client/types.gen";
 import { useNodeSpecs } from "@/components/flow/renderer";
+import { buildDataFromSpec } from "@/components/flow/renderer/specSeed";
 import { FlowEdge, FlowNode, FlowNodeData, NodeType } from "@/components/flow/types";
 import { PostHogEvent } from "@/constants/posthog-events";
 // customer-center-platform fork（母 repo W2d task 2.2c／2.2e）：app 層唯讀訊號。
@@ -45,19 +46,11 @@ function extractWorkflowErrors(payload: unknown): WorkflowError[] {
     return [];
 }
 
-// Build initial node data from spec defaults. Replaces the per-type
+// Initial node data comes from spec defaults (`buildDataFromSpec`, shared
+// with the node form's seed in specSeed.ts). Replaces the per-type
 // hardcoded `getNewNode` switch — adding a new node type is now zero
 // frontend code: declare the spec on the backend and the defaults flow
 // through here.
-function buildDataFromSpec(spec: NodeSpec): Record<string, unknown> {
-    const data: Record<string, unknown> = {};
-    for (const prop of spec.properties) {
-        if (prop.default !== undefined && prop.default !== null) {
-            data[prop.name] = prop.default;
-        }
-    }
-    return data;
-}
 
 function buildNewNode(
     type: string,
@@ -651,6 +644,9 @@ export const useWorkflowState = ({
         saveTemplateContextVariables,
         saveWorkflowConfigurations,
         saveDictionary,
+        // customer-center-platform fork（母 repo editor-save-publish-fix D2）：發布被
+        // 工作流驗證拒絕時由頁首交回錯誤清單，以同一套標示節點與頁首錯誤清單。
+        applyWorkflowErrors,
         // Export undo/redo state
         undo,
         redo,

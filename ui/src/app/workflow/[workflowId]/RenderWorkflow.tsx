@@ -119,6 +119,7 @@ function RenderWorkflow({
         onConnect,
         onEdgesChange,
         onNodesChange,
+        applyWorkflowErrors,
     } = useWorkflowState({
         initialWorkflowName,
         workflowId,
@@ -541,6 +542,7 @@ function RenderWorkflow({
                     onBackToDraft={handleBackToDraft}
                     hasDraft={hasDraft}
                     onPublished={handlePublished}
+                    onPublishFailed={applyWorkflowErrors}
                     renameWorkflow={renameWorkflow}
                 />
 

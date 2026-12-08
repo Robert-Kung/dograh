@@ -8,6 +8,7 @@ import { useWorkflow } from "@/app/workflow/[workflowId]/contexts/WorkflowContex
 import type { NodeSpec } from "@/client/types.gen";
 import { DocumentBadges } from "@/components/flow/DocumentBadges";
 import { NodeEditForm, useNodeSpecs } from "@/components/flow/renderer";
+import { editablePropertyNames, seedValues } from "@/components/flow/renderer/specSeed";
 import { ToolBadges } from "@/components/flow/ToolBadges";
 import { FlowNodeData } from "@/components/flow/types";
 import { Button } from "@/components/ui/button";
@@ -71,18 +72,6 @@ const DOC_URL_BY_SPEC: Record<string, string | undefined> = {
 function resolveIcon(name: string): LucideIcon {
     const icons = LucideIcons as unknown as Record<string, LucideIcon>;
     return icons[name] ?? Circle;
-}
-
-function seedValues(
-    data: FlowNodeData,
-    spec: NodeSpec,
-): Record<string, unknown> {
-    const d = data as unknown as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const prop of spec.properties) {
-        out[prop.name] = d[prop.name] ?? prop.default ?? undefined;
-    }
-    return out;
 }
 
 interface TriggerEndpoints {
@@ -551,8 +540,10 @@ export const GenericNode = memo(({ data, selected, id, type }: GenericNodeProps)
     );
 
     // ── Dirty / save / open handlers ────────────────────────────────────
+    // Excluded properties (gateway marker) are notes, not fields: they are
+    // never seeded, so they never count towards "dirty".
     const propertyNames = useMemo(
-        () => spec?.properties.map((p) => p.name) ?? [],
+        () => (spec ? editablePropertyNames(spec) : []),
         [spec],
     );
 
@@ -670,6 +661,7 @@ export const GenericNode = memo(({ data, selected, id, type }: GenericNodeProps)
                             spec={spec}
                             values={values}
                             onChange={setValues}
+                            nodeData={data as unknown as Record<string, unknown>}
                             context={{
                                 tools: tools ?? [],
                                 documents: documents ?? [],

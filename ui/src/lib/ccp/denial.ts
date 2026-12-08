@@ -48,7 +48,7 @@ const MAX_DETAIL = 200;
  * 呈現端一律以文字節點渲染，**MUST NOT** `dangerouslySetInnerHTML`——
  * 這裡的消毒是為了不讓上游訊息在畫面上偽造版面，不是取代前者。
  */
-function plainText(value: unknown, max: number): string {
+export function plainText(value: unknown, max: number): string {
     if (typeof value !== 'string') return '';
     const flattened = value.replace(/[\u0000-\u001F\u007F-\u009F]+/g, ' ');
     const collapsed = flattened.replace(/\s+/g, ' ').trim();
