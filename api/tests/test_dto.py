@@ -127,3 +127,28 @@ def test_sanitize_noop_on_empty_and_unknown_types():
     }
     out = sanitize_workflow_definition(definition)
     assert out["nodes"][0]["data"] == {"anything": "goes"}
+
+
+# r3b-closed-greeting 2.1: the closed-hours fields are checked where they are
+# written (closed_greeting_problems), never on read — a call built from a draft
+# holding an older value must start.
+def _with_start_data(**data) -> dict:
+    import json
+
+    definition = json.loads((_FIXTURES_DIR / "clean.json").read_text())
+    definition["nodes"][0]["data"].update(data)
+    return definition
+
+
+def test_closed_hours_fields_unset_stay_null():
+    data = ReactFlowDTO.model_validate(_with_start_data()).nodes[0].data
+    assert data.closed_greeting is None
+    assert data.closed_action is None
+
+
+def test_closed_hours_residual_values_do_not_fail_validation():
+    dto = ReactFlowDTO.model_validate(
+        _with_start_data(closed_greeting="字" * 500, closed_action="explode")
+    )
+    assert len(dto.nodes[0].data.closed_greeting) == 500
+    assert dto.nodes[0].data.closed_action == "explode"

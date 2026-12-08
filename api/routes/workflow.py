@@ -51,7 +51,11 @@ from api.services.workflow.ambient_noise import (
     drop_unchanged_foreign_key,
     foreign_ambient_noise_key,
 )
-from api.services.workflow.dto import ReactFlowDTO, sanitize_workflow_definition
+from api.services.workflow.dto import (
+    ReactFlowDTO,
+    closed_greeting_problems,
+    sanitize_workflow_definition,
+)
 from api.services.workflow.duplicate import duplicate_workflow
 from api.services.workflow.errors import ItemKind, WorkflowError
 from api.services.workflow.run_usage_response import (
@@ -132,16 +136,22 @@ def _trigger_path_validation_http_exception(
 async def _validate_workflow_definition(
     workflow_definition: Optional[dict],
     exclude_workflow_id: Optional[int] = None,
+    *,
+    publishing: bool = False,
 ) -> list[WorkflowError]:
     """Run DTO + graph + trigger-conflict checks on a workflow definition.
 
     Returns the list of errors (empty if the definition is valid). This is
     the single source of truth for "is this workflow valid?" — used by the
-    /validate route (read-only audit) and the /publish route (gate).
+    /validate route (read-only audit) and the /publish route (gate, which
+    passes ``publishing``: see :func:`closed_greeting_problems`).
     """
     errors: list[WorkflowError] = []
     if not workflow_definition:
         return errors
+
+    # ----------- Closed-hours opening settings (r3b-closed-greeting) -------
+    errors.extend(closed_greeting_problems(workflow_definition, publishing=publishing))
 
     # ----------- DTO Validation ------------
     dto: Optional[ReactFlowDTO] = None
@@ -420,6 +430,11 @@ async def create_workflow(
     instance_errors = _node_instance_validation_errors(workflow_definition)
     if instance_errors:
         raise _validation_errors_http_exception(instance_errors)
+    # r3b-closed-greeting (review IR2): this stores the definition as the
+    # published version, so it gets the publish-time check.
+    closed_errors = closed_greeting_problems(workflow_definition, publishing=True)
+    if closed_errors:
+        raise _validation_errors_http_exception(closed_errors)
 
     # Validate trigger path uniqueness BEFORE creating the workflow so we
     # don't leave an orphaned workflow record when the trigger conflicts.
@@ -813,7 +828,7 @@ async def publish_workflow(
         raise HTTPException(status_code=400, detail="No draft to publish")
 
     errors = await _validate_workflow_definition(
-        draft.workflow_json, exclude_workflow_id=workflow_id
+        draft.workflow_json, exclude_workflow_id=workflow_id, publishing=True
     )
     if errors:
         raise _validation_errors_http_exception(errors)
@@ -1029,6 +1044,11 @@ async def update_workflow(
         instance_errors = _node_instance_validation_errors(workflow_definition)
         if instance_errors:
             raise _validation_errors_http_exception(instance_errors, status_code=409)
+        # r3b-closed-greeting E1.1: the closed-hours settings are checked
+        # where they are written; the DTO itself reads any string.
+        closed_errors = closed_greeting_problems(workflow_definition)
+        if closed_errors:
+            raise _validation_errors_http_exception(closed_errors)
         if workflow_definition:
             existing_workflow = await db_client.get_workflow(
                 workflow_id, organization_id=user.selected_organization_id

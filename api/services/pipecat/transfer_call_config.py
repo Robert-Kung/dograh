@@ -464,6 +464,73 @@ def _allowlist_problems(url: str) -> tuple[list[str], list[str]]:
     return problems, []
 
 
+def _drop_unusable_health_keys(checked: dict) -> None:
+    """The ``queueHealthUrl`` gate of :func:`revalidate_transfer_config`, in place.
+
+    Shape first, then the canon's allowlist; a URL that fails either loses
+    both ``queueHealthUrl`` and ``queueHealthToken`` (the bearer token is never
+    sent to an unvetted host), with the event said below. Shared with
+    :func:`deployment_health_config` so the opening's business-hours lookup
+    (r3b-closed-greeting E3) runs the very same check, not a copy.
+    """
+    health_url = checked.get("queueHealthUrl")
+    if health_url is not None and str(health_url).strip():
+        problem = _health_url_problem(str(health_url))
+        if problem:
+            _config_event(
+                "transfer.config_rejected",
+                f"transfer.config_rejected field=queueHealthUrl: {problem}; "
+                f"queue health probe disabled for this call (W2a issue #3)",
+                field="queueHealthUrl",
+            )
+            for key in ("queueHealthUrl", "queueHealthToken"):
+                checked.pop(key, None)
+        else:
+            # **白名單也要有通話期執行點**（platform review gate F-1／H3）。
+            # 在此之前它只有兩個執行點：preflight §7（部署期一次性，有已知繞道）
+            # 與開機期步驟③——而③在正本讀不到時降級為 ``unverifiable``、**不擋開機**
+            # （D-A5 的取捨，本身是對的）。於是「掛載存在但檔案讀不動／半寫入／
+            # 編碼壞掉」這幾種狀態下，一個被改壞的 ``QUEUE_HEALTH_URL`` 會讓每一次
+            # 健康探測把 ``Authorization: Bearer <QUEUE_HEALTH_TOKEN>`` 送去該主機。
+            # egress 圍堵把可達面縮到內網（``FilterDefaultDeny`` ＋ internal network），
+            # 但那是**另一道控制**，不是這一格自己的。
+            #
+            # **「檢查跑不成」與「值不合格」在這裡採同一個處置**，理由與開機期相反：
+            # 開機期擋下去等於平台停止接聽電話（不可接受）；通話期只是**停用探測**，
+            # 而那是 ``queue_health`` 已經明文當成可接受降級的處置（未設定即
+            # ``return True``）。代價是失去健康閘，收益是憑證不外送到未驗證的主機——
+            # 前者有 C4 的其他出口兜著，後者沒有。
+            verdicts, unchecked = _allowlist_problems(str(health_url))
+            # 「正本沒有規則」不在通話期停用探測——見 _NO_ALLOWLIST_VERDICT。
+            no_rule = [v for v in verdicts if v == _NO_ALLOWLIST_VERDICT]
+            verdicts = [v for v in verdicts if v != _NO_ALLOWLIST_VERDICT]
+            if no_rule and not (verdicts or unchecked):
+                _config_event(
+                    "transfer.deploy_config_unverified",
+                    "transfer.deploy_config_unverified field=queueHealthUrl: "
+                    + _NO_ALLOWLIST_VERDICT
+                    + "; probe continues (an empty allowlist is a legal canon state)",
+                    field="queueHealthUrl",
+                    level="warning",
+                )
+            if verdicts or unchecked:
+                reason = "; ".join(verdicts or unchecked)
+                event = (
+                    "transfer.config_rejected"
+                    if verdicts
+                    else "transfer.deploy_config_unverified"
+                )
+                _config_event(
+                    event,
+                    f"{event} field=queueHealthUrl: {reason}; queue health probe "
+                    f"disabled for this call and the bearer token is NOT sent "
+                    f"(review gate F-1)",
+                    field="queueHealthUrl",
+                )
+                for key in ("queueHealthUrl", "queueHealthToken"):
+                    checked.pop(key, None)
+
+
 def revalidate_transfer_config(config: dict) -> dict:
     """Merge the deployment layer in, then re-check every shape (issue #3, W3a).
 
@@ -568,62 +635,7 @@ def revalidate_transfer_config(config: dict) -> dict:
     # URL 仍是那個未驗證的主機，``capacity_gate`` 的溢流探測照樣把
     # ``Authorization: Bearer`` 送過去，而運維只看得到 ``field=destination`` 的事件。
     # 兩關互相獨立（健康探測不看目的地），先後只由「憑證不得未經白名單外送」決定。
-    health_url = checked.get("queueHealthUrl")
-    if health_url is not None and str(health_url).strip():
-        problem = _health_url_problem(str(health_url))
-        if problem:
-            _config_event(
-                "transfer.config_rejected",
-                f"transfer.config_rejected field=queueHealthUrl: {problem}; "
-                f"queue health probe disabled for this call (W2a issue #3)",
-                field="queueHealthUrl",
-            )
-            for key in ("queueHealthUrl", "queueHealthToken"):
-                checked.pop(key, None)
-        else:
-            # **白名單也要有通話期執行點**（platform review gate F-1／H3）。
-            # 在此之前它只有兩個執行點：preflight §7（部署期一次性，有已知繞道）
-            # 與開機期步驟③——而③在正本讀不到時降級為 ``unverifiable``、**不擋開機**
-            # （D-A5 的取捨，本身是對的）。於是「掛載存在但檔案讀不動／半寫入／
-            # 編碼壞掉」這幾種狀態下，一個被改壞的 ``QUEUE_HEALTH_URL`` 會讓每一次
-            # 健康探測把 ``Authorization: Bearer <QUEUE_HEALTH_TOKEN>`` 送去該主機。
-            # egress 圍堵把可達面縮到內網（``FilterDefaultDeny`` ＋ internal network），
-            # 但那是**另一道控制**，不是這一格自己的。
-            #
-            # **「檢查跑不成」與「值不合格」在這裡採同一個處置**，理由與開機期相反：
-            # 開機期擋下去等於平台停止接聽電話（不可接受）；通話期只是**停用探測**，
-            # 而那是 ``queue_health`` 已經明文當成可接受降級的處置（未設定即
-            # ``return True``）。代價是失去健康閘，收益是憑證不外送到未驗證的主機——
-            # 前者有 C4 的其他出口兜著，後者沒有。
-            verdicts, unchecked = _allowlist_problems(str(health_url))
-            # 「正本沒有規則」不在通話期停用探測——見 _NO_ALLOWLIST_VERDICT。
-            no_rule = [v for v in verdicts if v == _NO_ALLOWLIST_VERDICT]
-            verdicts = [v for v in verdicts if v != _NO_ALLOWLIST_VERDICT]
-            if no_rule and not (verdicts or unchecked):
-                _config_event(
-                    "transfer.deploy_config_unverified",
-                    "transfer.deploy_config_unverified field=queueHealthUrl: "
-                    + _NO_ALLOWLIST_VERDICT
-                    + "; probe continues (an empty allowlist is a legal canon state)",
-                    field="queueHealthUrl",
-                    level="warning",
-                )
-            if verdicts or unchecked:
-                reason = "; ".join(verdicts or unchecked)
-                event = (
-                    "transfer.config_rejected"
-                    if verdicts
-                    else "transfer.deploy_config_unverified"
-                )
-                _config_event(
-                    event,
-                    f"{event} field=queueHealthUrl: {reason}; queue health probe "
-                    f"disabled for this call and the bearer token is NOT sent "
-                    f"(review gate F-1)",
-                    field="queueHealthUrl",
-                )
-                for key in ("queueHealthUrl", "queueHealthToken"):
-                    checked.pop(key, None)
+    _drop_unusable_health_keys(checked)
 
     destination = checked.get("destination")
     try:
@@ -743,6 +755,35 @@ def _deployment_only_config(why: str) -> dict | None:
         field="tool_uuids",
     )
     return revalidate_transfer_config({})
+
+
+_HEALTH_KEYS = (
+    "queueHealthUrl",
+    "queueHealthToken",
+    "queueHealthTimeoutSeconds",
+    "queueHealthCacheTtlSeconds",
+)
+
+
+def deployment_health_config() -> dict:
+    """The deployment layer's queue-health keys alone, through the same gate.
+
+    For a business-hours lookup on a call with no transfer config to take
+    them from (no transfer tool, or its lookup failed — r3b-closed-greeting
+    E3 第 4 點). ``{}`` when no usable ``queueHealthUrl`` is supplied: the
+    caller then asks nobody and reports nothing (an assistant without a
+    transfer tool is not a deployment defect). Deliberately not
+    ``revalidate_transfer_config({})``: that also judges ``destination`` and
+    would report a ``field=destination`` event on every such call.
+    """
+    supplied = deployment_transfer_config()
+    health = {key: supplied[key] for key in _HEALTH_KEYS if key in supplied}
+    if not str(health.get("queueHealthUrl") or "").strip():
+        return {}
+    _drop_unusable_health_keys(health)
+    if "queueHealthUrl" not in health:
+        return {}
+    return health
 
 
 async def find_transfer_call_config(workflow, organization_id: int) -> dict | None:

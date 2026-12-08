@@ -113,6 +113,11 @@ class RecordingConsentGate:
     def should_record(self) -> bool:
         return self._notice_played
 
+    @property
+    def notice_queued(self) -> bool:
+        """The notice went into the TTS queue (not that it was heard)."""
+        return self._notice_played
+
     def _start_greeting_is_audio(self) -> bool:
         try:
             workflow = getattr(self._engine, "workflow", None)

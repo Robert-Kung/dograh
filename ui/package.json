@@ -14,7 +14,10 @@
     "test:ccp-access": "node scripts/ccp-access-rules.test.mts",
     "test:refer-uri": "node scripts/refer-uri-vectors.test.mts",
     "test:transfer-config": "node scripts/transfer-call-config.test.mts",
-    "test:ccp-ui-denied": "node scripts/ccp-ui-denied.test.mts"
+    "test:ccp-ui-denied": "node scripts/ccp-ui-denied.test.mts",
+    "test:node-edit-form": "node --import ./scripts/render-loader.mjs scripts/node-edit-form.test.tsx",
+    "test:spec-seed": "node --import ./scripts/render-loader.mjs scripts/spec-seed.test.tsx",
+    "test:publish-result": "node --import ./scripts/render-loader.mjs scripts/publish-result.test.mts"
   },
   "dependencies": {
     "@dagrejs/dagre": "^1.1.4",

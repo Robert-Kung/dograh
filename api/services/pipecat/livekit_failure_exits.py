@@ -263,6 +263,10 @@ class CallFailureState:
         # The idle hangup is saying goodbye or ending the call
         # (livekit_idle_farewell): the watchdog drops its triggers meanwhile.
         self.idle_end_in_progress = False
+        # The closed-hours play-then-hang-up owns the exit while its text
+        # plays (closed_greeting, r3b-closed-greeting E5). Its own flag: the
+        # idle hangup reads idle_end_in_progress as "my goodbye is running".
+        self.closed_end_in_progress = False
         self._stt: Optional[STTService] = None
 
     def attach_stt(self, stt: Optional[STTService]) -> None:

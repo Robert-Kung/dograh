@@ -33,7 +33,7 @@ from api.mcp_server.tools._workflow_projection import (
 )
 from api.mcp_server.tracing import traced_tool
 from api.mcp_server.ts_bridge import TsBridgeError, parse_code
-from api.services.workflow.dto import ReactFlowDTO
+from api.services.workflow.dto import ReactFlowDTO, closed_greeting_problems
 from api.services.workflow.layout import reconcile_positions
 from api.services.workflow.trigger_paths import validate_trigger_paths
 from api.services.workflow.workflow_graph import WorkflowGraph
@@ -127,6 +127,14 @@ async def save_workflow(workflow_id: int, code: str) -> dict[str, Any]:
         return _error_result(
             "validation_error",
             "\n".join(issue.message for issue in trigger_path_issues),
+        )
+
+    # 1c. Closed-hours opening settings (r3b-closed-greeting review IR2):
+    # a draft gets the draft-save check, as PUT /workflow/{id} does.
+    closed_errors = closed_greeting_problems(payload)
+    if closed_errors:
+        return _error_result(
+            "validation_error", "\n".join(e["message"] for e in closed_errors)
         )
 
     # 2. Pydantic shape check (defence in depth — parser is spec-driven).

@@ -10,6 +10,7 @@ from api.services.ccp import call_meta, smoke
 from api.services.integrations import IntegrationRuntimeSession
 from api.services.pipecat.audio_config import AudioConfig
 from api.services.pipecat.audio_playback import play_audio_loop
+from api.services.pipecat.closed_greeting import NoticeMark, OpeningCheck
 from api.services.pipecat.in_memory_buffers import (
     InMemoryLogsBuffer,
     InMemoryRecordingBuffers,
@@ -75,11 +76,14 @@ def register_event_handlers(
     integration_runtime_sessions: list[IntegrationRuntimeSession] | None = None,
     consent_gate=None,
     safetynet_watchdog=None,
+    failure_exits=None,
 ):
     """Register all event handlers for transport and task events.
 
     ``safetynet_watchdog`` (LIVEKIT runs with the watchdog installed) owns the
     exit for every non-fatal pipeline error; see ``on_pipeline_error``.
+    ``failure_exits`` (the run's ``LiveKitFailureExits``) feeds the
+    closed-hours opening's playback checks (r3b-closed-greeting).
 
     Returns:
         In-memory recording buffers for use by other handlers.
@@ -117,6 +121,13 @@ def register_event_handlers(
             and not ready_state["initial_response_triggered"]
         ):
             ready_state["initial_response_triggered"] = True
+
+            # r3b-closed-greeting: is it out of hours? Asked now, in parallel
+            # with the pre-call fetch and the notice; waited for (bounded)
+            # only before the opening. LIVEKIT streaming calls only.
+            opening_check = None
+            if _closed_opening_applies():
+                opening_check = OpeningCheck(engine)
 
             asyncio.create_task(
                 _capture_call_event(
@@ -166,17 +177,45 @@ def register_event_handlers(
 
             # S-L8-RECORD: the recording notice precedes the greeting — both
             # go through the same FIFO task.queue_frame, so ordering holds.
+            # The bot-speech count before it lets the closed opening tell the
+            # notice's playback from its own (r3b-closed-greeting E5).
+            state = getattr(failure_exits, "state", None)
+            pre_notice_mark = state.playback.started if state is not None else None
             if consent_gate is not None:
                 await consent_gate.play_notice()
+
+            closed = opening_check is not None and await opening_check.closed()
 
             # Set the start node now (after pre-call fetch data is merged)
             # so that render_template() has the complete _call_context_vars.
             await engine.set_node(engine.workflow.start_node_id)
+            if closed:
+                await engine.queue_closed_opening(
+                    exits=failure_exits,
+                    notice=NoticeMark(
+                        queued=consent_gate is not None and consent_gate.notice_queued,
+                        started_mark=pre_notice_mark,
+                    ),
+                )
+                return
             await engine.queue_node_opening(
                 node_id=engine.workflow.start_node_id,
                 previous_node_id=None,
                 generate_if_no_greeting=True,
             )
+
+    def _closed_opening_applies() -> bool:
+        """LIVEKIT streaming calls only (spec〈打烊開場的適用範圍〉).
+
+        telephony, web test calls (smallwebrtc) and text-chat keep their
+        opening. Realtime (speech-to-speech) LIVEKIT calls keep theirs too
+        until their closed opening lands (tasks 4.x).
+        """
+        return (
+            isinstance(transport, LiveKitTransport)
+            and failure_exits is not None
+            and not failure_exits.is_realtime
+        )
 
     # Shared "caller connected" / "caller hung up" actions. They take *args
     # because the event that drives them differs per transport (livekit-event-

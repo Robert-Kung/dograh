@@ -138,6 +138,37 @@ async def resolve_transfer_decision(
     return decision
 
 
+def scheduled_open(
+    schedule: dict | None,
+    now: datetime,
+    override: Literal["open", "closed"] | None = None,
+) -> bool:
+    """The schedule dimension alone: 主控台公休／例外日 > 週表 (pure).
+
+    Shared by the transfer gate (:func:`plan_transfer`) and the opening's
+    business-hours check (``closed_greeting``, r3b-closed-greeting E2), so the
+    two can never read the same inputs differently. ``override`` is the
+    console's verdict; ``None`` leaves the weekly ``schedule`` to decide, and
+    an absent schedule is open (:func:`business_hours.is_open`).
+    """
+    if override == "closed":
+        return False
+    if override == "open":
+        return True
+    return is_open(schedule, now)
+
+
+def note_transfer_attempt(engine) -> None:
+    """Count one transfer attempt on ``engine`` (monotonic, never reset).
+
+    ``_livekit_transfer_in_progress`` is cleared in the flow's ``finally``,
+    so it cannot say "a transfer happened while I was waiting"; the closed
+    opening's play-then-hang-up compares this count before and after its
+    prompt and yields for good when it moved (r3b-closed-greeting E5).
+    """
+    engine._transfer_attempts = getattr(engine, "_transfer_attempts", 0) + 1
+
+
 def plan_transfer(
     schedule: dict | None,
     after_hours_action: str | None,
@@ -156,13 +187,7 @@ def plan_transfer(
     weekly schedule when given; ``None`` (no override, lookup failed or not
     consulted) leaves the behavior exactly as before r3b-open-close-toggle.
     """
-    if override == "closed":
-        scheduled_open = False
-    elif override == "open":
-        scheduled_open = True
-    else:
-        scheduled_open = is_open(schedule, now)
-    if scheduled_open:
+    if scheduled_open(schedule, now, override):
         return TransferDecision.REFER if queue_healthy else TransferDecision.UNAVAILABLE
 
     action = (
@@ -364,6 +389,7 @@ async def execute_cold_transfer(
             verdict (see :mod:`hours_override`). The safetynet passes ``False``
             explicitly — it REFERs regardless of hours.
     """
+    note_transfer_attempt(engine)
     if not valid_destination(destination):
         # Pre-flight failure never reaches _do_refer — emit here so a config
         # typo still alerts and tags the call (S-L7-OBS H2).
