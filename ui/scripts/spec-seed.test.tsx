@@ -195,6 +195,25 @@ check("6 incomplete marker", () => {
     assert.equal(Object.hasOwn(seedValues(dbNode, spec), "pre_call_fetch_enabled"), false);
 });
 
+// ⑦ review U5: three excluded neighbours do not stack three identical notes —
+// the gateway's message shows once, later notes keep only the title row and a
+// short "already has it" line.
+check("7 neighbours share one message", () => {
+    const node = {
+        ...dbNode,
+        pre_call_fetch_enabled: true,
+        pre_call_fetch_url: "https://example.invalid/x",
+        pre_call_fetch_credential_uuid: "55555555-5555-4555-8555-555555555555",
+    };
+    const html = render(implSpec, node);
+    const all = text(html);
+    const count = (needle: string) => all.split(needle).length - 1;
+    assert.equal(count("本部署不開放經編輯器設定這個欄位"), 1, "message repeated");
+    assert.equal(count("存檔會被閘門拒絕"), 1, "present_message repeated");
+    assert.equal(count("此節點已含這個欄位"), 3, "each note still says it is present");
+    for (const key of EXCLUDED) assert.ok(note(html, key), `${key} note missing`);
+});
+
 if (failures.length) {
     console.error(`spec-seed: ${failures.length} failed\n  ${failures.join("\n  ")}`);
     process.exit(1);

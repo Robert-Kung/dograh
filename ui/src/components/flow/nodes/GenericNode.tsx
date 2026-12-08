@@ -8,7 +8,7 @@ import { useWorkflow } from "@/app/workflow/[workflowId]/contexts/WorkflowContex
 import type { NodeSpec } from "@/client/types.gen";
 import { DocumentBadges } from "@/components/flow/DocumentBadges";
 import { NodeEditForm, useNodeSpecs } from "@/components/flow/renderer";
-import { editablePropertyNames, seedValues } from "@/components/flow/renderer/specSeed";
+import { seedValues } from "@/components/flow/renderer/specSeed";
 import { ToolBadges } from "@/components/flow/ToolBadges";
 import { FlowNodeData } from "@/components/flow/types";
 import { Button } from "@/components/ui/button";
@@ -540,10 +540,8 @@ export const GenericNode = memo(({ data, selected, id, type }: GenericNodeProps)
     );
 
     // ── Dirty / save / open handlers ────────────────────────────────────
-    // Excluded properties (gateway marker) are notes, not fields: they are
-    // never seeded, so they never count towards "dirty".
     const propertyNames = useMemo(
-        () => (spec ? editablePropertyNames(spec) : []),
+        () => spec?.properties.map((p) => p.name) ?? [],
         [spec],
     );
 

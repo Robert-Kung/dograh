@@ -14,12 +14,15 @@
  *
  * ## 呈現規則（design D2）
  *
- * - 閘門 403（帶我方說明信封）：**不 toast**——`denial-fallback.ts` 已對寫入方法
- *   顯示一張帶原因的說明，再疊一張會出現兩則說法。只留 `console.warn`。
- * - 工作流驗證錯誤（`{detail: {is_valid: false, errors}}`）：前 5 條、每條純文字
- *   限 200 字，超過 5 條註明另有幾項；錯誤清單交呼叫端標示節點。
+ * - 閘門 403（狀態碼 403 且帶我方說明信封）：**不 toast**——`denial-fallback.ts`
+ *   已對寫入方法顯示一張帶原因的說明，再疊一張會出現兩則說法。只留 `console.warn`。
+ *   閘門的 502／503 也帶信封，但兜底只對 403 出提示，所以它們照失敗提示呈現
+ *   （review R1：否則 dograh-api 掛掉時發布毫無提示）。
+ * - 工作流驗證錯誤（`{detail: {is_valid: false, errors}}`）：前 5 條、每條遮罩後
+ *   純文字限 200 字，超過 5 條註明另有幾項；錯誤清單交呼叫端標示節點。
  * - 其他錯誤：一條「伺服器訊息：」＋遮罩後（網址、含 `@` 的片段）限 200 字的
- *   上游原文；取不到字串時給繁中的通用句。
+ *   上游原文；取不到字串時給繁中的通用句。SDK 呼叫本身 throw（連線失敗）給
+ *   連線失敗的固定句，不把 `Failed to fetch` 當成伺服器訊息。
  * - 文字一律以 React 文字節點呈現，MUST NOT `dangerouslySetInnerHTML`。
  */
 
@@ -38,12 +41,18 @@ export const MAX_ITEM_LENGTH = 200;
 export const FAILURE_DURATION_MS = 8000;
 
 const SERVER_PREFIX = '伺服器訊息：';
-const NO_REASON = '請稍後再試；重複失敗請聯絡負責建置的窗口。';
+// 能按發布的只有實施方（建置窗口本身），所以通用句不叫他「聯絡建置窗口」（review U2）。
+const NO_REASON = '伺服器沒有附上原因。請重新整理頁面後再試一次；仍失敗時請查 dograh-api 與閘門的日誌。';
+const NO_VALIDATION_MESSAGE = '有一項驗證錯誤沒有附上說明，請看頁首的錯誤清單。';
+const CONNECTION_FAILED = '無法連線到伺服器，請確認網路連線後再試一次。';
 
 /** SDK 回應中本檔用得到的部分。 */
 export interface WriteResponse {
     data?: unknown;
     error?: unknown;
+    response?: { status?: number };
+    /** SDK 呼叫本身 throw（連線失敗）時由 `settle` 標上。 */
+    network?: boolean;
 }
 
 export type WriteOutcome =
@@ -67,12 +76,25 @@ function validationErrors(error: unknown): WorkflowError[] {
     );
 }
 
-/** 遮罩（design D2 安全 S1）：網址片段與含 `@` 的片段，以連續非空白為單位。 */
+// 零寬與方向控制字元：夾在 `:/` 與 `/` 之間就能讓片段比對失手（review S3）。
+const INVISIBLE = /[\u200B-\u200F\u2060-\u2064\uFEFF\u202A-\u202E\u2066-\u2069\u00AD]/g;
+
+/**
+ * 遮罩（design D2 安全 S1）：網址片段與含 `@` 的片段，以連續非空白為單位。
+ * 先 NFKC（全形 `＠`／`：／／` 折成半形）並去零寬字元，再額外比對 NFKC 不折的
+ * `﹫` 以外字形（review S3）。沒有 scheme 的網址（`example.com/x`）不遮，見 design D2。
+ */
 export function maskServerText(text: string): string {
     return text
+        .normalize('NFKC')
+        .replace(INVISIBLE, '')
         .split(/(\s+)/)
         .map((token) =>
-            token.includes('://') ? '〔網址已遮蔽〕' : token.includes('@') ? '〔已遮蔽〕' : token,
+            /:\/\/|：\/\//.test(token)
+                ? '〔網址已遮蔽〕'
+                : /[@＠﹫]/.test(token)
+                  ? '〔已遮蔽〕'
+                  : token,
         )
         .join('');
 }
@@ -88,15 +110,20 @@ function serverMessage(error: unknown): string {
 export function writeOutcome(response: WriteResponse): WriteOutcome {
     if (!response.error) return { ok: true, data: response.data };
     const error = response.error;
-    if (ccpDenialFromError(error)) {
+    if (response.network) {
+        return {
+            ok: false, fromGateway: false, items: [CONNECTION_FAILED], extra: 0, workflowErrors: [],
+        };
+    }
+    if (response.response?.status === 403 && ccpDenialFromError(error)) {
         return { ok: false, fromGateway: true, items: [], extra: 0, workflowErrors: [] };
     }
     const workflowErrors = validationErrors(error);
     if (workflowErrors.length > 0) {
         const items = workflowErrors
             .slice(0, MAX_ITEMS)
-            .map((e) => plainText(e.message, MAX_ITEM_LENGTH))
-            .map((t) => t || NO_REASON);
+            .map((e) => plainText(maskServerText(plainText(e.message, Number.MAX_SAFE_INTEGER)), MAX_ITEM_LENGTH))
+            .map((t) => t || NO_VALIDATION_MESSAGE);
         return {
             ok: false,
             fromGateway: false,
@@ -130,7 +157,7 @@ async function settle(call: () => Promise<WriteResponse>): Promise<WriteResponse
     try {
         return await call();
     } catch (error) {
-        return { error: error ?? NO_REASON };
+        return { error: error ?? CONNECTION_FAILED, network: true };
     }
 }
 

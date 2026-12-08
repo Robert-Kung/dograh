@@ -2,7 +2,11 @@ import { Fragment, useCallback } from "react";
 
 import type { NodeSpec, PropertySpec } from "@/client/types.gen";
 import { plainText } from "@/lib/ccp/denial";
-import { type CcpExcludedNotice, ccpExcludedNotice } from "@/lib/ccp/excluded-field";
+import {
+    CCP_EXCLUDED_GENERIC,
+    type CcpExcludedNotice,
+    ccpExcludedNotice,
+} from "@/lib/ccp/excluded-field";
 
 import { closedActionHint } from "./closedGreeting";
 import { evaluateDisplayOptions } from "./displayOptions";
@@ -52,6 +56,12 @@ export function NodeEditForm({
 
     const hint = closedActionHint(values);
     const merged = { ...nodeData, ...values };
+    // Neighbouring excluded properties (the three pre_call_fetch_* fields) would
+    // otherwise stack identical notes: only the first visible one carries the
+    // gateway's message, and only the first one marked present carries the full
+    // "already has it" copy; later ones get the short line (review U5).
+    let messageShown = false;
+    let fullPresentShown = false;
 
     return (
         <div className="grid gap-3">
@@ -62,12 +72,17 @@ export function NodeEditForm({
                     if (!present && !evaluateDisplayOptions(p.display_options, merged)) {
                         return null;
                     }
+                    const showMessage = !messageShown;
+                    const fullPresent = present && !fullPresentShown;
+                    messageShown = true;
+                    fullPresentShown ||= present;
                     return (
                         <ExcludedFieldNote
                             key={p.name}
                             spec={p}
                             notice={notice}
-                            present={present}
+                            showMessage={showMessage}
+                            present={present ? (fullPresent ? "full" : "short") : null}
                         />
                     );
                 }
@@ -81,7 +96,7 @@ export function NodeEditForm({
                             context={context}
                         />
                         {p.name === "closed_action" && hint && (
-                            <p role="status" className="text-xs">
+                            <p role="status" className="text-xs text-destructive">
                                 {hint}
                             </p>
                         )}
@@ -102,11 +117,15 @@ export function NodeEditForm({
 function ExcludedFieldNote({
     spec,
     notice,
+    showMessage,
     present,
 }: {
     spec: PropertySpec;
     notice: CcpExcludedNotice;
-    present: boolean;
+    /** False for a later neighbour: the gateway's message is already on screen. */
+    showMessage: boolean;
+    /** The node carries the key: full copy on the first such note, short line after. */
+    present: "full" | "short" | null;
 }) {
     return (
         <div
@@ -118,8 +137,12 @@ function ExcludedFieldNote({
                 <span className="text-sm">{plainText(spec.display_name, 80)}</span>
                 <span className="text-xs text-muted-foreground">{notice.title}</span>
             </div>
-            <p className="text-xs text-muted-foreground">{notice.message}</p>
-            {present && <p className="text-sm font-medium">{notice.presentMessage}</p>}
+            {showMessage && <p className="text-xs text-muted-foreground">{notice.message}</p>}
+            {present && (
+                <p className="text-sm font-medium">
+                    {present === "full" ? notice.presentMessage : CCP_EXCLUDED_GENERIC.presentMessage}
+                </p>
+            )}
         </div>
     );
 }

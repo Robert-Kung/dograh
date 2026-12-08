@@ -34,8 +34,3 @@ export function buildDataFromSpec(spec: NodeSpec): Record<string, unknown> {
     }
     return data;
 }
-
-/** Names of the properties the form edits (excluded ones are read-only notes). */
-export function editablePropertyNames(spec: NodeSpec): string[] {
-    return spec.properties.filter((p) => !isCcpExcluded(p)).map((p) => p.name);
-}

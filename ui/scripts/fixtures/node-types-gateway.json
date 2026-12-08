@@ -1,5 +1,5 @@
 {
-  "_source": "母 repo febe54e25b40a4bf9652dfc0335df6fa705ba72c 的 editor-gateway，經 services/editor-gateway 測試腳手架（假上游回 tests/fixtures/node_types_real.json＝dograh b0db52ce registry 匯出）取得 GET /api/v1/node-types 的實際回應；implementer／supervisor 兩個 session 各一份。產生腳本：母 repo openspec/changes/editor-save-publish-fix/evidence/gen_gateway_fixture.py（於 services/editor-gateway 下以 uv run 執行），未手改。",
+  "_source": "母 repo a77b99a072e0bdc6eeced5f472bf43de9e510f91 的 editor-gateway，經 services/editor-gateway 測試腳手架（假上游回 tests/fixtures/node_types_real.json＝dograh b0db52ce registry 匯出）取得 GET /api/v1/node-types 的實際回應；implementer／supervisor 兩個 session 各一份。產生腳本：母 repo openspec/changes/editor-save-publish-fix/evidence/gen_gateway_fixture.py（於 services/editor-gateway 下以 uv run 執行），未手改。",
   "implementer": {
     "spec_version": "1.0.0",
     "node_types": [
@@ -419,17 +419,14 @@
             "name": "pre_call_fetch_enabled",
             "type": "boolean",
             "display_name": "Pre-Call Data Fetch",
-            "description": "When true, makes a POST request to an external API before the call starts and merges the JSON response into the call context as template variables.",
-            "default": null,
-            "required": false,
             "display_options": null,
-            "editor": null,
+            "default": null,
             "extra": {
               "ccp_excluded": {
                 "kind": "field-excluded",
                 "title": "本部署不開放",
                 "message": "本部署不開放經編輯器設定這個欄位（欄位層排除清單），表單不提供輸入。",
-                "present_message": "此節點已含這個欄位（值不顯示），存檔會被閘門拒絕。請依維運手冊〈編輯器：排除欄位的既存值〉請維運清除後再編輯。"
+                "present_message": "此節點已含這個欄位（值不顯示），存檔會被閘門拒絕。請維運依維運手冊〈編輯器：排除欄位的既存值〉清除後再編輯。"
               }
             }
           },
@@ -437,9 +434,6 @@
             "name": "pre_call_fetch_url",
             "type": "url",
             "display_name": "Endpoint URL",
-            "description": "URL the pre-call POST request is sent to. The request body includes caller and called numbers.",
-            "default": null,
-            "required": false,
             "display_options": {
               "show": {
                 "pre_call_fetch_enabled": [
@@ -448,13 +442,13 @@
               },
               "hide": null
             },
-            "editor": null,
+            "default": null,
             "extra": {
               "ccp_excluded": {
                 "kind": "field-excluded",
                 "title": "本部署不開放",
                 "message": "本部署不開放經編輯器設定這個欄位（欄位層排除清單），表單不提供輸入。",
-                "present_message": "此節點已含這個欄位（值不顯示），存檔會被閘門拒絕。請依維運手冊〈編輯器：排除欄位的既存值〉請維運清除後再編輯。"
+                "present_message": "此節點已含這個欄位（值不顯示），存檔會被閘門拒絕。請維運依維運手冊〈編輯器：排除欄位的既存值〉清除後再編輯。"
               }
             }
           },
@@ -462,9 +456,6 @@
             "name": "pre_call_fetch_credential_uuid",
             "type": "credential_ref",
             "display_name": "Authentication",
-            "description": "Optional credential attached to the pre-call request.",
-            "default": null,
-            "required": false,
             "display_options": {
               "show": {
                 "pre_call_fetch_enabled": [
@@ -473,13 +464,13 @@
               },
               "hide": null
             },
-            "editor": null,
+            "default": null,
             "extra": {
               "ccp_excluded": {
                 "kind": "field-excluded",
                 "title": "本部署不開放",
                 "message": "本部署不開放經編輯器設定這個欄位（欄位層排除清單），表單不提供輸入。",
-                "present_message": "此節點已含這個欄位（值不顯示），存檔會被閘門拒絕。請依維運手冊〈編輯器：排除欄位的既存值〉請維運清除後再編輯。"
+                "present_message": "此節點已含這個欄位（值不顯示），存檔會被閘門拒絕。請維運依維運手冊〈編輯器：排除欄位的既存值〉清除後再編輯。"
               }
             }
           },
@@ -1603,17 +1594,14 @@
             "name": "pre_call_fetch_enabled",
             "type": "boolean",
             "display_name": "Pre-Call Data Fetch",
-            "description": "When true, makes a POST request to an external API before the call starts and merges the JSON response into the call context as template variables.",
-            "default": null,
-            "required": false,
             "display_options": null,
-            "editor": null,
+            "default": null,
             "extra": {
               "ccp_excluded": {
                 "kind": "field-excluded",
                 "title": "本部署不開放",
                 "message": "本部署不開放經編輯器設定這個欄位（欄位層排除清單）。如需調整請聯絡實施方。",
-                "present_message": "此節點已含這個欄位（值不顯示）。如需調整請聯絡實施方。"
+                "present_message": "此節點已含這個欄位（值不顯示）。"
               }
             }
           },
@@ -1621,9 +1609,6 @@
             "name": "pre_call_fetch_url",
             "type": "url",
             "display_name": "Endpoint URL",
-            "description": "URL the pre-call POST request is sent to. The request body includes caller and called numbers.",
-            "default": null,
-            "required": false,
             "display_options": {
               "show": {
                 "pre_call_fetch_enabled": [
@@ -1632,13 +1617,13 @@
               },
               "hide": null
             },
-            "editor": null,
+            "default": null,
             "extra": {
               "ccp_excluded": {
                 "kind": "field-excluded",
                 "title": "本部署不開放",
                 "message": "本部署不開放經編輯器設定這個欄位（欄位層排除清單）。如需調整請聯絡實施方。",
-                "present_message": "此節點已含這個欄位（值不顯示）。如需調整請聯絡實施方。"
+                "present_message": "此節點已含這個欄位（值不顯示）。"
               }
             }
           },
@@ -1646,9 +1631,6 @@
             "name": "pre_call_fetch_credential_uuid",
             "type": "credential_ref",
             "display_name": "Authentication",
-            "description": "Optional credential attached to the pre-call request.",
-            "default": null,
-            "required": false,
             "display_options": {
               "show": {
                 "pre_call_fetch_enabled": [
@@ -1657,13 +1639,13 @@
               },
               "hide": null
             },
-            "editor": null,
+            "default": null,
             "extra": {
               "ccp_excluded": {
                 "kind": "field-excluded",
                 "title": "本部署不開放",
                 "message": "本部署不開放經編輯器設定這個欄位（欄位層排除清單）。如需調整請聯絡實施方。",
-                "present_message": "此節點已含這個欄位（值不顯示）。如需調整請聯絡實施方。"
+                "present_message": "此節點已含這個欄位（值不顯示）。"
               }
             }
           },

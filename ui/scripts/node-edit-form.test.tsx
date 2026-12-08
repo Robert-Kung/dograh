@@ -87,6 +87,8 @@ assert.ok(html.includes("（未選：照常答）"));
 
 // IU6: hang-up without a text says so while editing; with a text it does not.
 assert.ok(html.includes("播完掛斷需要填打烊開場文字"));
+// …and in the error colour (editor-save-publish-fix review R2: tasks 7.3 07a judges it red).
+assert.match(html, /<p role="status" class="[^"]*\btext-destructive\b[^"]*">播完掛斷需要填打烊開場文字/);
 assert.ok(!render({ closed_action: "hangup", closed_greeting: "今日公休" }).includes("播完掛斷需要"));
 assert.equal(closedActionHint({ closed_action: "answer" }), null);
 assert.equal(closedActionHint({ closed_action: "hangup", closed_greeting: "  " }) !== null, true);

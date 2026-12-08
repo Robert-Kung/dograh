@@ -205,9 +205,7 @@ await check("known upstream strings are kept verbatim", async () => {
 
 await check("no reason at all / network failure", async () => {
     const run = await publishWith(() => sdkError(502, {}));
-    assert.deepEqual(paragraphs(only(run, "error")[0]), [
-        "請稍後再試；重複失敗請聯絡負責建置的窗口。",
-    ]);
+    assert.equal(paragraphs(only(run, "error")[0]).length, 1);
     const thrown = await publishWith(() => Promise.reject(new TypeError("Failed to fetch")));
     assert.equal(only(thrown, "error").length, 1);
     assert.equal(only(thrown, "success").length, 0);
@@ -270,6 +268,64 @@ await check("duplicate success navigates", async () => {
     );
     assert.deepEqual(calls.map((c) => [c.kind, c.title]), [["success", "已複製工作流"]]);
     assert.deepEqual(went, [77]);
+});
+
+// review R1：閘門的 502／503 也帶說明信封，但 403 兜底只對 403 出提示——
+// 只有 403 才交給兜底，其餘照失敗提示呈現。
+await check("gateway 502/503 with an envelope still get a failure toast", async () => {
+    for (const status of [502, 503]) {
+        const body = {
+            detail: status === 502 ? "upstream unreachable" : "session verification unavailable",
+            ccp_notice: { kind: `status-${status}`, title: "上游回應異常", message: "請稍後再試。" },
+        };
+        const run = await publishWith(() => sdkError(status, body));
+        const errors = only(run, "error");
+        assert.equal(errors.length, 1, `${status}: error toasts ${errors.length}`);
+        assert.equal(errors[0].title, "發布失敗");
+        assert.equal(only(run, "success").length, 0);
+        const dup = await duplicateWith(() => sdkError(status, body));
+        assert.equal(dup.calls.filter((c) => c.kind === "error").length, 1, `duplicate ${status}`);
+    }
+});
+
+// review S3：NFKC、零寬字元、全形 ＠／﹫／：//
+await check("masking survives full-width and zero-width tricks", async () => {
+    const run = await publishWith(() =>
+        sdkError(500, { detail: "a ｈｔｔｐｓ：／／u:p＠h b x﹫y c h\u200b:/\u200b/z d u\u200b@v e x：//y" }),
+    );
+    const [p] = paragraphs(only(run, "error")[0]);
+    for (const bad of ["://", "@", "＠", "﹫", "：//", "\u200b"]) {
+        assert.ok(!p.includes(bad), `${JSON.stringify(bad)} left in ${p}`);
+    }
+    assert.equal(p, "伺服器訊息：a 〔網址已遮蔽〕 b 〔已遮蔽〕 c 〔網址已遮蔽〕 d 〔已遮蔽〕 e 〔網址已遮蔽〕");
+});
+
+// review S4：驗證錯誤的 message 也遮罩
+await check("validation messages are masked too", async () => {
+    const run = await publishWith(() =>
+        sdkError(422, { detail: { is_valid: false, errors: [
+            { kind: "node", id: "1", field: "f", message: "請改用 https://u:p@h/x 或 a@b" },
+        ] } }),
+    );
+    assert.deepEqual(paragraphs(only(run, "error")[0]), ["請改用 〔網址已遮蔽〕 或 〔已遮蔽〕"]);
+});
+
+// review R5／U2：網路錯誤用連線失敗的固定句；通用句不叫實施方找建置窗口；
+// 驗證錯誤不說「請稍後再試」
+await check("network failure, no-reason and empty validation copy", async () => {
+    const thrown = await publishWith(() => Promise.reject(new TypeError("Failed to fetch")));
+    const [net] = paragraphs(only(thrown, "error")[0]);
+    assert.ok(!net.startsWith("伺服器訊息："), net);
+    assert.ok(!net.includes("Failed to fetch"), net);
+    assert.ok(net.includes("連線"), net);
+    const none = paragraphs(only(await publishWith(() => sdkError(502, {})), "error")[0]);
+    assert.ok(!none.join("").includes("負責建置的窗口"), none.join(""));
+    const empty = await publishWith(() =>
+        sdkError(422, { detail: { is_valid: false, errors: [{ kind: "node", id: "1", field: "f", message: "" }] } }),
+    );
+    const [e] = paragraphs(only(empty, "error")[0]);
+    assert.ok(!e.includes("稍後再試"), e);
+    assert.ok(e.includes("頁首的錯誤清單"), e);
 });
 
 // 原始碼文字斷言（限制見檔頭）
