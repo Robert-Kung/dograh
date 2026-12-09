@@ -74,11 +74,16 @@ from api.utils.template_renderer import render_template
 _LEADING_GREETING = re.compile(r"^\s*(?:您好|你好)(?:[\s，,、。.！!]+|$)")
 
 
+def starts_with_greeting(text: str | None) -> bool:
+    """Whether ``text`` opens with 您好／你好 (the same closed set)."""
+    return bool(text) and _LEADING_GREETING.match(text) is not None
+
+
 def strip_leading_greeting(text: str) -> str:
     """``text`` without its leading 您好／你好 and the punctuation after it.
 
-    For a text greeting that follows system speech (the recording notice or
-    the closed-hours default sentence), so the caller hears one greeting.
+    For a text greeting that follows system speech which itself greeted the
+    caller (the recording notice), so the caller hears one greeting.
     Left as is when nothing would remain (never an empty opening, C4).
     """
     stripped = _LEADING_GREETING.sub("", text, count=1)
@@ -864,7 +869,7 @@ class PipecatEngine:
         node_id: str,
         previous_node_id: Optional[str] = None,
         generate_if_no_greeting: bool = False,
-        after_system_speech: bool = False,
+        after_greeting: bool = False,
         wait_before_generation: Optional[Callable[[], Awaitable[FirstTurn]]] = None,
     ) -> Literal["none", "greeting", "llm"]:
         """Queue the opening behavior for a node.
@@ -872,9 +877,9 @@ class PipecatEngine:
         This is the shared source of truth for how a node begins once the
         engine is ready and the node has already been set on the context.
 
-        ``after_system_speech``: system speech (the recording notice, the
-        closed-hours default sentence) is queued ahead of this opening; a
-        text greeting drops its leading greeting word
+        ``after_greeting``: system speech queued ahead of this opening (the
+        recording notice, the closed-hours default sentence) already opened
+        with a greeting word; a text greeting drops its own
         (:func:`strip_leading_greeting`). Recordings and LLM first turns are
         left as they are.
 
@@ -926,7 +931,7 @@ class PipecatEngine:
                     greeting_type == "text" and greeting_value and self.task is not None
                 ):
                     logger.debug("Playing text greeting via TTS")
-                    if after_system_speech:
+                    if after_greeting:
                         greeting_value = strip_leading_greeting(greeting_value)
                     # append_to_context=True so the assistant aggregator commits
                     # the greeting to the LLM context once TTS finishes; without

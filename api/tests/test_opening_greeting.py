@@ -104,14 +104,14 @@ async def _open(engine, **kwargs):
 @pytest.mark.parametrize(
     ("after", "spoken"), [(True, "我是 AI 客服。"), (False, "您好，我是 AI 客服。")]
 )
-async def test_a_text_greeting_drops_its_greeting_word_only_after_system_speech(
+async def test_a_text_greeting_drops_its_greeting_word_only_after_a_system_greeting(
     after, spoken
 ):
     engine, queued = _engine(greeting_type="text", greeting="您好，我是 AI 客服。")
     waiter = AsyncMock(return_value=FirstTurn.NOW)
 
     assert (
-        await _open(engine, after_system_speech=after, wait_before_generation=waiter)
+        await _open(engine, after_greeting=after, wait_before_generation=waiter)
         == "greeting"
     )
 
@@ -138,7 +138,7 @@ async def test_a_recorded_greeting_is_left_alone(monkeypatch):
     waiter = AsyncMock(return_value=FirstTurn.NOW)
 
     assert (
-        await _open(engine, after_system_speech=True, wait_before_generation=waiter)
+        await _open(engine, after_greeting=True, wait_before_generation=waiter)
         == "greeting"
     )
     assert played == ["您好，錄音開場"]
@@ -162,7 +162,7 @@ async def test_the_llm_first_turn_awaits_its_waiter(go_on, result, frames):
         return go_on
 
     assert (
-        await _open(engine, after_system_speech=True, wait_before_generation=waiter)
+        await _open(engine, after_greeting=True, wait_before_generation=waiter)
         == result
     )
     assert order == ["waited"]
@@ -283,25 +283,26 @@ async def test_a_failing_wait_still_lets_the_first_turn_follow(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("played", "queued", "drop"),
+    ("played", "queued", "greets", "drop"),
     [
-        (cg._Played.PLAYED, False, True),  # the default sentence played ahead
-        (cg._Played.PLAYBACK_STALLED, True, True),  # the notice is still ahead
-        (cg._Played.PLAYBACK_STALLED, False, False),  # nothing known to be ahead
+        (cg._Played.PLAYBACK_STALLED, True, True, True),  # a greeting notice
+        (cg._Played.PLAYED, True, True, True),
+        (cg._Played.PLAYED, False, False, False),  # the default does not greet
+        (cg._Played.PLAYED, True, False, False),  # nor does this notice
     ],
 )
-async def test_the_closed_opening_drops_its_greeting_word_when_system_speech_is_ahead(
-    monkeypatch, played, queued, drop
+async def test_the_closed_opening_drops_its_greeting_word_only_after_a_system_greeting(
+    monkeypatch, played, queued, greets, drop
 ):
-    """livekit-pipeline 〈開場不重複問候〉: the notice queued, or the default
-    sentence played — either one puts system speech ahead of the opening."""
+    """livekit-pipeline 〈開場不重複問候〉: only system speech that itself
+    greeted makes the opening drop its 您好."""
     opened = []
 
     async def speak_and_wait(*args, **kwargs):
         return played
 
-    async def original_opening(engine, *, after_system_speech=False):
-        opened.append(after_system_speech)
+    async def original_opening(engine, *, after_greeting=False):
+        opened.append(after_greeting)
 
     monkeypatch.setattr(cg, "speak_and_wait", speak_and_wait)
     monkeypatch.setattr(cg, "_original_opening", original_opening)
@@ -314,7 +315,7 @@ async def test_the_closed_opening_drops_its_greeting_word_when_system_speech_is_
     await cg._default_then_opening(
         engine,
         _exits(),
-        cg.NoticeMark(queued=queued, started_mark=3 if queued else None),
+        cg.NoticeMark(queued=queued, started_mark=3 if queued else None, greets=greets),
     )
 
     assert opened == [drop]
@@ -329,23 +330,30 @@ def test_text_chat_passes_neither():
 
     source = inspect.getsource(text_chat_runner)
     assert "queue_node_opening" in source
-    assert "after_system_speech" not in source
+    assert "after_greeting" not in source
     assert "wait_before_generation" not in source
 
 
 @pytest.mark.parametrize(
-    ("played", "after"),
-    [("played", True), ("start_timeout", False), ("playback_stalled", False)],
+    ("default", "played", "after"),
+    [
+        ("您好，目前為非營業時間。", "played", True),
+        ("您好，目前為非營業時間。", "start_timeout", False),
+        ("您好，目前為非營業時間。", "playback_stalled", False),
+        (cg.DEFAULT_CLOSED_GREETING, "played", False),  # it does not greet
+    ],
 )
 async def test_the_closed_opening_drops_the_greeting_word_only_once_the_default_played(
-    monkeypatch, played, after
+    monkeypatch, default, played, after
 ):
-    """design R3a: on the closed path only a played default sentence counts."""
+    """design R3a: on the closed path a default sentence counts only once it
+    has played, and only if it greets."""
 
     async def speak_and_wait(engine, state, text, notice, **kwargs):
         return played
 
     monkeypatch.setattr(cg, "speak_and_wait", speak_and_wait)
+    monkeypatch.setattr(cg, "DEFAULT_CLOSED_GREETING", default)
     opened = []
 
     async def queue_node_opening(**kwargs):
@@ -362,5 +370,5 @@ async def test_the_closed_opening_drops_the_greeting_word_only_once_the_default_
     await cg._default_then_opening(engine, _exits(), cg.NoticeMark())
 
     ((kwargs,),) = [opened]
-    assert kwargs["after_system_speech"] is after
+    assert kwargs["after_greeting"] is after
     assert "wait_before_generation" not in kwargs  # it already waited itself

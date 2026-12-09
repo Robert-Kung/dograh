@@ -191,6 +191,7 @@ def register_event_handlers(
                 await consent_gate.play_notice()
             notice = NoticeMark(
                 queued=consent_gate is not None and consent_gate.notice_queued,
+                greets=consent_gate is not None and consent_gate.notice_greets,
                 started_mark=pre_notice_mark,
             )
 
@@ -206,7 +207,7 @@ def register_event_handlers(
                 node_id=engine.workflow.start_node_id,
                 previous_node_id=None,
                 generate_if_no_greeting=True,
-                after_system_speech=notice.queued,
+                after_greeting=notice.greets,
                 wait_before_generation=notice_waiter(engine, failure_exits, notice),
             )
 

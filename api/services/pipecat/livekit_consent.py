@@ -104,6 +104,7 @@ class RecordingConsentGate:
         self._workflow_run_id = workflow_run_id
         self._is_realtime = is_realtime
         self._notice_played = False
+        self._notice_text: str | None = None
 
     @property
     def room_name(self) -> str:
@@ -117,6 +118,14 @@ class RecordingConsentGate:
     def notice_queued(self) -> bool:
         """The notice went into the TTS queue (not that it was heard)."""
         return self._notice_played
+
+    @property
+    def notice_greets(self) -> bool:
+        """The queued notice opens with a greeting word, so the opening after
+        it drops its own (livekit-pipeline 〈開場不重複問候〉)."""
+        from api.services.workflow.pipecat_engine import starts_with_greeting
+
+        return self._notice_played and starts_with_greeting(self._notice_text)
 
     def _start_greeting_is_audio(self) -> bool:
         try:
@@ -203,6 +212,7 @@ class RecordingConsentGate:
 
         # Queued, not yet spoken: a later TTS failure is not seen here.
         self._notice_played = True
+        self._notice_text = text
         version = consent_script_version()
         log_consent_event(
             "consent.notice_played",

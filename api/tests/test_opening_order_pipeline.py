@@ -631,19 +631,35 @@ async def test_closed_default_sentence_then_the_opening_without_its_greeting_wor
     assert starts[1] >= stops[0] and starts[2] >= stops[1]  # no overlap
 
 
-async def test_closed_default_sentence_without_a_notice_still_drops_the_greeting_word(
+async def test_closed_default_sentence_without_a_notice_keeps_the_greeting_word(
     monkeypatch, consent_records, exits, events
 ):
+    """「目前為非營業時間。」 does not greet, so the opening keeps its 您好."""
     monkeypatch.delenv("RECORD_CONSENT_NOTICE_TEXT", raising=False)
     call = await _call(greeting_type="text", greeting=GREETING)
     connect = _wire(monkeypatch, call, closed=True)
 
     await _run(call, lambda c: _until_then_hang_up(2)(c, connect))
 
-    assert call.tts.received_texts[:2] == [
-        cg.DEFAULT_CLOSED_GREETING,
-        GREETING_AFTER_NOTICE,
-    ]
+    assert call.tts.received_texts[:2] == [cg.DEFAULT_CLOSED_GREETING, GREETING]
+
+
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed"])
+async def test_a_notice_without_a_greeting_word_leaves_the_opening_as_written(
+    monkeypatch, consent_records, exits, events, closed
+):
+    notice = "本通電話將會錄音並留存文字紀錄。"
+    monkeypatch.setenv("RECORD_CONSENT_NOTICE_TEXT", notice)
+    monkeypatch.setenv("RECORD_CONSENT_SCRIPT_VERSION", SCRIPT_VERSION)
+    call = await _call(greeting_type="text", greeting=GREETING)
+    connect = _wire(monkeypatch, call, closed=closed)
+    spoken = (
+        [notice, cg.DEFAULT_CLOSED_GREETING, GREETING] if closed else [notice, GREETING]
+    )
+
+    await _run(call, lambda c: _until_then_hang_up(len(spoken))(c, connect))
+
+    assert call.tts.received_texts[: len(spoken)] == spoken
 
 
 async def test_a_custom_closed_text_is_spoken_as_written_and_nothing_follows(
@@ -682,7 +698,7 @@ async def test_the_notice_record_and_event_are_as_before(
     call = await _call(**start)
     connect = _wire(monkeypatch, call)
 
-    await _run(call, lambda c: _until_then_hang_up(2)(c, connect))
+    recording = await _run(call, lambda c: _until_then_hang_up(2)(c, connect))
 
     (played,) = events.named("consent.notice_played")
     assert played == {
@@ -695,8 +711,12 @@ async def test_the_notice_record_and_event_are_as_before(
     record = written["annotations"]["consent_notice"]
     assert run_id == RUN and set(record) == {"played_at", "script_version"}
     assert record["script_version"] == SCRIPT_VERSION
-    # The notice went out verbatim (its 您好 kept) and first; the opening
-    # follows it, in the audio and in the transcript.
+    # The notice went out verbatim (its 您好 kept) and first. The evidence
+    # that it played before the opening is the playback events
+    # (call-recording-compliance 〈告知與開場的銜接可稽核〉): the opening's
+    # first bot-started comes after the notice's bot-stopped. The transcript
+    # is written at queue time, so it only shows the queue order.
     opening = GREETING_AFTER_NOTICE if greeting else REPLY
     assert call.tts.received_texts[:2] == [NOTICE, opening]
-    assert _bot_lines(call)[:2] == [NOTICE, opening]
+    assert recording.times("bot_started")[1] >= recording.times("bot_stopped")[0]
+    assert _bot_lines(call)[:2] == [NOTICE, opening]  # queue order only

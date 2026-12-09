@@ -208,11 +208,13 @@ class OpeningCheck:
 
 @dataclass(frozen=True)
 class NoticeMark:
-    """Whether the recording notice was queued, and the bot-speech count
-    before it was (``PlaybackTracker.started``)."""
+    """Whether the recording notice was queued, the bot-speech count before
+    it was (``PlaybackTracker.started``), and whether it opens with a
+    greeting word (then the opening after it drops its own)."""
 
     queued: bool = False
     started_mark: Optional[int] = None
+    greets: bool = False
 
 
 def emit_event(event: str, engine, reason: str, **fields) -> None:
@@ -457,13 +459,19 @@ async def _queue_text(engine, text: str) -> None:
     await engine.task.queue_frame(TTSSpeakFrame(text, append_to_context=True))
 
 
-async def _original_opening(engine, *, after_system_speech: bool = False) -> None:
+async def _original_opening(engine, *, after_greeting: bool = False) -> None:
     await engine.queue_node_opening(
         node_id=engine.workflow.start_node_id,
         previous_node_id=None,
         generate_if_no_greeting=True,
-        after_system_speech=after_system_speech,
+        after_greeting=after_greeting,
     )
+
+
+def _default_greets() -> bool:
+    from api.services.workflow.pipecat_engine import starts_with_greeting
+
+    return starts_with_greeting(DEFAULT_CLOSED_GREETING)
 
 
 async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
@@ -479,9 +487,11 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         greeting = engine.get_start_greeting()
         if greeting is not None and greeting[0] == "text":
             await _queue_text(engine, DEFAULT_CLOSED_GREETING)
-            await _original_opening(engine, after_system_speech=True)
+            await _original_opening(
+                engine, after_greeting=notice.greets or _default_greets()
+            )
             return
-        await _original_opening(engine, after_system_speech=notice.queued)
+        await _original_opening(engine, after_greeting=notice.greets)
         return
 
     yielded = _yield_check(engine)
@@ -513,11 +523,15 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         return
     if played != _Played.PLAYED:
         logger.info(f"closed-hours default sentence {played}; opening follows")
-    # The opening drops its leading greeting when system speech is ahead of
-    # it: the recording notice was queued, or the default sentence is known
-    # to have played (livekit-pipeline 〈開場不重複問候〉).
+    # The opening drops its leading greeting only when system speech ahead
+    # of it already greeted: the queued notice opens with one, or the default
+    # sentence does and is known to have played (livekit-pipeline
+    # 〈開場不重複問候〉). 「目前為非營業時間。」 does not, so without a
+    # greeting notice the opening keeps its 您好.
     await _original_opening(
-        engine, after_system_speech=notice.queued or played == _Played.PLAYED
+        engine,
+        after_greeting=notice.greets
+        or (played == _Played.PLAYED and _default_greets()),
     )
 
 

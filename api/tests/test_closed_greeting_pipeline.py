@@ -521,13 +521,9 @@ async def test_f_the_default_sentence_plays_out_before_the_opening(exits, events
     segments = recording.segments_before_end()
     assert len(segments) == 3
     assert all(_played_out(seg, UTTERANCE_MS) for seg in segments), segments
-    # opening-greeting-intro D3: the opening drops its leading 您好 once the
-    # default sentence played ahead of it.
-    assert call.tts.received_texts[:3] == [
-        NOTICE,
-        cg.DEFAULT_CLOSED_GREETING,
-        "這裡是客服中心。",
-    ]
+    # opening-greeting-intro D3: neither this notice nor the default sentence
+    # greets, so the opening keeps its 您好.
+    assert call.tts.received_texts[:3] == [NOTICE, cg.DEFAULT_CLOSED_GREETING, GREETING]
     assert call.llm.get_current_step() == 0
     assert recording.kinds("llm_context") == []
 

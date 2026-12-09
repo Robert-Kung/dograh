@@ -124,7 +124,10 @@ def _register(
             log.append("notice")
 
         gate = types.SimpleNamespace(
-            room_name="cs-x", play_notice=play_notice, notice_queued=True
+            room_name="cs-x",
+            play_notice=play_notice,
+            notice_queued=True,
+            notice_greets=True,
         )
 
     state = CallFailureState()
@@ -177,7 +180,7 @@ async def test_closed_livekit_call_opens_closed_after_the_notice(monkeypatch):
         "queue_closed_opening",
     ]
     kwargs = call.log[-1][1]
-    assert kwargs["notice"] == cg.NoticeMark(queued=True, started_mark=3)
+    assert kwargs["notice"] == cg.NoticeMark(queued=True, started_mark=3, greets=True)
     assert kwargs["exits"].state.playback.started == 3
 
 
@@ -198,7 +201,7 @@ async def test_open_livekit_call_opens_exactly_as_before(monkeypatch):
         "node_id": "start",
         "previous_node_id": None,
         "generate_if_no_greeting": True,
-        "after_system_speech": True,
+        "after_greeting": True,
         "wait_before_generation": None,
     }
 
