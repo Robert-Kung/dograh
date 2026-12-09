@@ -26,6 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from api.db import db_client
+from api.services.ccp import call_records as cr
 from api.services.ccp import call_scope as cs
 
 MAX_WINDOW = timedelta(days=7)
@@ -33,7 +34,6 @@ MAX_CARRY = 500
 MAX_UNSETTLED = 500
 MAX_LIMIT = 50
 MAX_RUN_ID = 2147483647
-STATEMENT_TIMEOUT = "5s"
 REASONS = ("transfer_failed", "system_error", "after_hours", "ai_unresolved")
 
 
@@ -139,35 +139,42 @@ _CLASSIFIED = f"""
       )
 """
 
-_UNSETTLED_SQL = text(
-    f"""WITH c AS ({_CLASSIFIED})
-    SELECT id FROM c WHERE NOT settled ORDER BY id LIMIT :unsettled_cap"""
-)
-
-_COUNTS_SQL = text(
-    f"""WITH c AS ({_CLASSIFIED})
-    SELECT reason, count(*) FROM c
-    WHERE settled AND reason IS NOT NULL GROUP BY reason"""
-)
-
 _PRIORITY = "CASE c.reason " + " ".join(
     f"WHEN '{r}' THEN {i}" for i, r in enumerate(REASONS)
 )
 _PRIORITY += " END"
 
-_ITEMS_SQL = text(
-    f"""WITH c AS ({_CLASSIFIED})
-    SELECT c.id, c.created_at, c.reason, m.caller_masked
-    FROM c LEFT JOIN ccp_call_meta m ON m.workflow_run_id = c.id
-    WHERE c.settled AND c.reason IS NOT NULL
-    ORDER BY {_PRIORITY}, c.created_at DESC, c.id DESC
-    LIMIT :limit"""
+# One statement for all three parts (review R1／R10): they must come from the
+# same snapshot — three statements under READ COMMITTED each take their own,
+# and a run settling in between would be listed beyond its count or counted
+# and carried at once. One statement is also bounded by one statement
+# timeout, so dograh answers (or fails) well inside the queue's 8 s budget.
+_MISSED_SQL = text(
+    f"""WITH c AS ({_CLASSIFIED}),
+    u AS (
+        SELECT id FROM c WHERE NOT settled ORDER BY id LIMIT :unsettled_cap
+    ),
+    k AS (
+        SELECT reason, count(*) AS n FROM c
+        WHERE settled AND reason IS NOT NULL GROUP BY reason
+    ),
+    i AS (
+        SELECT c.id, c.created_at, c.reason, m.caller_masked,
+               row_number() OVER (
+                   ORDER BY {_PRIORITY}, c.created_at DESC, c.id DESC
+               ) AS ord
+        FROM c LEFT JOIN ccp_call_meta m ON m.workflow_run_id = c.id
+        WHERE c.settled AND c.reason IS NOT NULL
+    )
+    SELECT 'u' AS part, id, NULL::timestamptz AS created_at, NULL::text AS reason,
+           NULL::text AS caller_masked, NULL::bigint AS n, id AS ord FROM u
+    UNION ALL
+    SELECT 'k', NULL, NULL, reason, NULL, n, NULL FROM k
+    UNION ALL
+    SELECT 'i', id, created_at, reason, caller_masked, NULL, ord FROM i
+    WHERE ord <= :limit
+    ORDER BY part, ord"""
 )
-
-
-def _is_statement_timeout(exc: DBAPIError) -> bool:
-    orig = exc.orig
-    return (getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)) == "57014"
 
 
 async def query_missed_calls(
@@ -179,34 +186,33 @@ async def query_missed_calls(
         "since": query.since,
         "until": query.until,
         "carry": list(query.carry_run_ids),
+        "unsettled_cap": MAX_UNSETTLED + 1,
+        "limit": query.limit,
     }
     try:
         # The autobegun transaction carries SET LOCAL and is rolled back when
-        # the session closes.
+        # the session closes. Same timeout and detection as call records.
         async with db_client.async_session() as session:
             await session.execute(
-                text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
+                text(f"SET LOCAL statement_timeout = '{cr.STATEMENT_TIMEOUT}'")
             )
-            unsettled = [
-                row[0]
-                for row in (
-                    await session.execute(
-                        _UNSETTLED_SQL, {**params, "unsettled_cap": MAX_UNSETTLED + 1}
-                    )
-                ).all()
-            ]
-            if len(unsettled) > MAX_UNSETTLED:
-                raise UnsettledOverflow()
-            counts = {r: 0 for r in REASONS}
-            for reason, n in (await session.execute(_COUNTS_SQL, params)).all():
-                counts[reason] = int(n)
-            rows = (
-                await session.execute(_ITEMS_SQL, {**params, "limit": query.limit})
-            ).all()
+            result = (await session.execute(_MISSED_SQL, params)).all()
     except DBAPIError as exc:
-        if _is_statement_timeout(exc):
+        if cr._is_statement_timeout(exc):
             raise MissedCallsTimeout() from None
         raise
+    unsettled = [row.id for row in result if row.part == "u"]
+    if len(unsettled) > MAX_UNSETTLED:
+        raise UnsettledOverflow()
+    counts = {r: 0 for r in REASONS}
+    for row in result:
+        if row.part == "k":
+            counts[row.reason] = int(row.n)
+    rows = [
+        (row.id, row.created_at, row.reason, row.caller_masked)
+        for row in result
+        if row.part == "i"
+    ]
     return {
         "counts": counts,
         "items": [

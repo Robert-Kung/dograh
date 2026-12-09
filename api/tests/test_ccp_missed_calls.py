@@ -396,10 +396,54 @@ async def test_unsettled_cap(add_run):
 
 
 async def test_statement_timeout_raises(db_session, monkeypatch, workflow):
-    monkeypatch.setattr(mc, "STATEMENT_TIMEOUT", "1ms")
-    monkeypatch.setattr(mc, "_UNSETTLED_SQL", text("SELECT 1 FROM pg_sleep(1)"))
+    """Same timeout constant and detection as call records (review R10)."""
+    from api.services.ccp import call_records as cr
+
+    monkeypatch.setattr(cr, "STATEMENT_TIMEOUT", "1ms")
+    monkeypatch.setattr(mc, "_MISSED_SQL", text("SELECT 1 FROM pg_sleep(1)"))
     with pytest.raises(mc.MissedCallsTimeout):
         await _query()
+
+
+async def test_one_statement_one_snapshot(add_run, monkeypatch):
+    """Review R1: unsettled ids, counts and items come from ONE statement, so
+    they share one snapshot — a run settling meanwhile cannot be listed beyond
+    its count, nor counted and carried at once. And one statement timeout
+    bounds the whole query (R10)."""
+    from api.db import db_client
+
+    await add_run(NOW - timedelta(hours=1), outcome="transfer_failed:refer_failed")
+    await add_run(NOW - timedelta(minutes=5), outcome=None, completed=False)
+    statements = []
+    real = db_client.async_session
+
+    def spying():
+        cm = real()
+
+        class Wrap:
+            async def __aenter__(self):
+                session = await cm.__aenter__()
+                execute = session.execute
+
+                async def spy(stmt, *args, **kwargs):
+                    statements.append(str(stmt))
+                    return await execute(stmt, *args, **kwargs)
+
+                session.execute = spy
+                return session
+
+            async def __aexit__(self, *exc):
+                return await cm.__aexit__(*exc)
+
+        return Wrap()
+
+    monkeypatch.setattr(db_client, "async_session", spying)
+    window = _q(since=NOW - timedelta(days=7), until=NOW)
+    result = await _query(window)
+    assert result["counts"]["transfer_failed"] >= 1 and result["unsettled_run_ids"]
+    queries = [s for s in statements if not s.lstrip().upper().startswith("SET ")]
+    assert len(queries) == 1, statements
+    assert statements[0].startswith("SET LOCAL statement_timeout")
 
 
 # --- validation (no DB) -----------------------------------------------------

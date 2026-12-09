@@ -541,7 +541,10 @@ async def execute_cold_transfer(
 
         # line-missed-call-push D3: the gate judged the call closed (both
         # announce branches, and an alternate queue without a valid
-        # destination falling back to the AI) -- the digest's "打烊來電".
+        # destination falling back to the AI). The marker makes an
+        # ``ai_completed`` call the digest's "打烊來電"; the alternate-queue
+        # fallback above already recorded ``transfer_failed:*``, which outranks
+        # the marker, so that call is listed as "轉真人失敗".
         # Spawned before the prompt is queued and never awaited.
         try:
             run_id = get_current_run_id()

@@ -24,7 +24,10 @@ from loguru import logger
 
 from api.services.observability import alerts, call_events, call_outcome
 
-pytestmark = pytest.mark.usefixtures("no_leaked_background_tasks")
+pytestmark = [
+    pytest.mark.usefixtures("no_leaked_background_tasks"),
+    pytest.mark.real_call_fact_write,
+]
 
 TPE = ZoneInfo("Asia/Taipei")
 SCHED = {"tz": "Asia/Taipei", "mon": [["09:00", "18:00"]]}

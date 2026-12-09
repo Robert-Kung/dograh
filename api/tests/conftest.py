@@ -630,6 +630,25 @@ def reset_safetynet_latch():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _stub_call_fact_write(request, monkeypatch):
+    """Call-fact markers (line-missed-call-push D3) are spawned in the
+    background from transfer, after-hours and closed-greeting paths. Left
+    real, every test that drives those paths would issue an un-awaited
+    ``update_workflow_run`` against whatever database is configured (review
+    R9). Tests that exercise the write itself opt out with
+    ``@pytest.mark.real_call_fact_write``; tests that assert on markers patch
+    their own recorder over this one."""
+    if request.node.get_closest_marker("real_call_fact_write"):
+        return
+    from api.services.observability import call_outcome
+
+    async def write_call_fact(workflow_run_id, **facts):
+        return None
+
+    monkeypatch.setattr(call_outcome, "write_call_fact", write_call_fact)
+
+
 @pytest.fixture
 async def no_leaked_background_tasks():
     """The test loop is session-scoped: an exit left running here (a REFER

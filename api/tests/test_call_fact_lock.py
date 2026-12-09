@@ -19,7 +19,10 @@ from api.db import db_client
 from api.db.models import OrganizationModel, UserModel, WorkflowRunModel
 from api.services.observability import call_events, call_outcome
 
-pytestmark = pytest.mark.usefixtures("no_leaked_background_tasks")
+pytestmark = [
+    pytest.mark.usefixtures("no_leaked_background_tasks"),
+    pytest.mark.real_call_fact_write,
+]
 
 
 @pytest.fixture
