@@ -1104,6 +1104,7 @@ async def _run_pipeline_impl(
             recording_router=recording_router,
             press0_gate=press0_gate,
             failure_state=failure_exits.state,
+            empty_turn_phase=engine.empty_turn_phase,
         )
 
     # Create pipeline task with audio configuration

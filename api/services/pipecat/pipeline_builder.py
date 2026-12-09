@@ -41,6 +41,7 @@ def build_pipeline(
     recording_router=None,
     press0_gate=None,
     failure_state=None,
+    empty_turn_phase=None,
 ):
     """Build the main pipeline with all components.
 
@@ -57,6 +58,9 @@ def build_pipeline(
         failure_state: Optional CallFailureState (LiveKit). When provided,
             gates directly before and after the LLM stop it once the call is
             being transferred.
+        empty_turn_phase: Optional engine query (``PipecatEngine.empty_turn_phase``)
+            handed to the empty-turn fallback, so an empty turn at the end node
+            gets a farewell instead of a re-prompt.
     """
     # Build processors list with optional voicemail detection
     processors = [transport.input()]  # Transport user input
@@ -76,7 +80,10 @@ def build_pipeline(
         processors.append(voicemail_detector.detector())
 
     # Continue with the rest of the pipeline
-    post_llm = [EmptyLLMTurnFallbackProcessor(), pipeline_engine_callback_processor]
+    post_llm = [
+        EmptyLLMTurnFallbackProcessor(phase=empty_turn_phase),
+        pipeline_engine_callback_processor,
+    ]
     if recording_router:
         post_llm.append(recording_router)
 

@@ -26,7 +26,20 @@ LLM 的 input task 依序轉送，早於被取消那輪的 End 抵達。標記�
 - 按 0 轉真人：Press0Gate 在 broadcast_interruption 之前先推 CallerBargeInFrame。
 其他直接 broadcast_interruption、沒有先送標記的來源不在此保證內。LLM 自然結束後
 對方才開口的空輪仍會補話（固有的競態窗口）。被插話的輪不改變連續空輪的計數。
+
+**補什麼依通話狀態而定（end-node-no-reprompt）。** 建構時可注入 ``phase``，
+在判定空輪的當下查一次，回傳三態之一：
+- ``PHASE_CONVERSATION``（含未注入）：上述行為——補再提示，連續第二個空輪沉默。
+- ``PHASE_END_NODE``：已在結束節點且已決定結束。補固定道別句（每個空輪都補、
+  不改變連續空輪的計數）。結束已啟動，沉默不會交給 safetynet 轉真人，只會變成
+  無聲掛斷；「請再說一次」接著掛斷則是誤導。
+- ``PHASE_ENDING``：其他路徑已決定結束（轉接、打烊、閒置、時長上限等），結束
+  話術由那條路徑負責，空輪不補任何話。
 """
+
+from collections.abc import Callable
+
+from loguru import logger
 
 from pipecat.frames.frames import (
     Frame,
@@ -47,6 +60,11 @@ from pipecat.utils.text.alnum_utils import has_alnum
 EMPTY_LLM_TURN_FALLBACK_TEXT = (
     "不好意思，我這邊剛剛沒有處理好，可以請您再說一次您的問題嗎？"
 )
+END_NODE_FAREWELL_TEXT = "感謝您的來電，祝您有美好的一天，再見。"
+
+PHASE_CONVERSATION = "conversation"
+PHASE_END_NODE = "end_node"
+PHASE_ENDING = "ending"
 
 
 class CallerBargeInFrame(SystemFrame):
@@ -62,9 +80,15 @@ def _is_function_call(frame: Frame) -> bool:
 
 
 class EmptyLLMTurnFallbackProcessor(FrameProcessor):
-    def __init__(self, fallback_text: str = EMPTY_LLM_TURN_FALLBACK_TEXT):
+    def __init__(
+        self,
+        fallback_text: str = EMPTY_LLM_TURN_FALLBACK_TEXT,
+        *,
+        phase: Callable[[], str] | None = None,
+    ):
         super().__init__()
         self._fallback_text = fallback_text
+        self._phase = phase
         self._in_response = False
         self._called_function = False
         self._text = ""
@@ -93,12 +117,21 @@ class EmptyLLMTurnFallbackProcessor(FrameProcessor):
             self._in_response = False
             if self._called_function or has_alnum(self._text):
                 self._fell_back_last_turn = False
+                return
+            phase = self._phase() if self._phase else PHASE_CONVERSATION
+            if phase == PHASE_END_NODE:
+                logger.info("empty LLM turn at the end node: saying the farewell")
+                await self._say(END_NODE_FAREWELL_TEXT)
+            elif phase == PHASE_ENDING:
+                logger.info("empty LLM turn after the call was ended: adding nothing")
             elif not self._fell_back_last_turn:
+                logger.info("empty LLM turn: asking the caller to repeat")
                 self._fell_back_last_turn = True
-                await self.push_frame(
-                    TTSSpeakFrame(
-                        self._fallback_text,
-                        append_to_context=True,
-                        persist_to_logs=True,
-                    )
-                )
+                await self._say(self._fallback_text)
+            else:
+                logger.info("second empty LLM turn in a row: staying silent")
+
+    async def _say(self, text: str) -> None:
+        await self.push_frame(
+            TTSSpeakFrame(text, append_to_context=True, persist_to_logs=True)
+        )

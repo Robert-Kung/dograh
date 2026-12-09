@@ -600,7 +600,7 @@ async def execute_text_chat_pending_turn(
     pipeline = Pipeline(
         [
             llm,
-            EmptyLLMTurnFallbackProcessor(),
+            EmptyLLMTurnFallbackProcessor(phase=engine.empty_turn_phase),
             capture_processor,
             assistant_context_aggregator,
             pipeline_metrics_aggregator,

@@ -464,7 +464,7 @@ async def build_idle_call(
             *(upstream or []),
             user_aggregator,
             *llm_stage,
-            EmptyLLMTurnFallbackProcessor(),
+            EmptyLLMTurnFallbackProcessor(phase=engine.empty_turn_phase),
             tts,
             output,
             _OutputTap(recording),
