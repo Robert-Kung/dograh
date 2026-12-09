@@ -51,6 +51,7 @@ from pipecat.tests.mock_transport import MockTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.turns.user_mute import (
     CallbackUserMuteStrategy,
+    FunctionCallUserMuteStrategy,
     MuteUntilFirstBotCompleteUserMuteStrategy,
 )
 from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy
@@ -335,6 +336,7 @@ async def build_idle_call(
     is_realtime: bool = False,
     press0_config: Optional[dict] = None,
     upstream: Optional[list[FrameProcessor]] = None,
+    function_call_mute: bool = False,
 ) -> IdleCall:
     """Assemble the call the way ``_run_pipeline_impl`` does, around mocks.
 
@@ -344,6 +346,9 @@ async def build_idle_call(
     ``upstream``: processors placed where STT sits (after the input and the
     press-0 gate, ahead of the user aggregator and the LLM) — e.g. one that
     holds frames back the way an STT still connecting does.
+    ``function_call_mute``: add ``FunctionCallUserMuteStrategy`` between the
+    other two, so the user mute strategies are the production three
+    (``run_pipeline.py``).
     """
     workflow_run = workflow_run if workflow_run is not None else livekit_run()
     livekit = workflow_run.mode == WorkflowRunMode.LIVEKIT.value
@@ -395,6 +400,7 @@ async def build_idle_call(
         ),
         user_mute_strategies=[
             MuteUntilFirstBotCompleteUserMuteStrategy(),
+            *([FunctionCallUserMuteStrategy()] if function_call_mute else []),
             CallbackUserMuteStrategy(should_mute_callback=engine.should_mute_user),
         ],
         user_idle_timeout=idle_timeout,

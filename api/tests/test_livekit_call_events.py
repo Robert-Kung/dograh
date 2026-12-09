@@ -47,6 +47,12 @@ class FakeEngine:
         self._call_context_vars = {}
         self.cleanup = AsyncMock()
 
+    def node_has_greeting(self, node_id):
+        return False
+
+    def disarm_opening_lock(self, reason):
+        pass
+
     def is_call_disposed(self):
         return self._disposed
 

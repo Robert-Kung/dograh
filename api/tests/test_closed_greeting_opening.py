@@ -203,6 +203,7 @@ async def test_open_livekit_call_opens_exactly_as_before(monkeypatch):
         "generate_if_no_greeting": True,
         "after_greeting": True,
         "wait_before_generation": None,
+        "opening_speech_ahead": 1,
     }
 
 
@@ -276,6 +277,7 @@ def _engine(greeting=None):
         end_call_with_reason=end_call_with_reason,
         set_mute_pipeline=lambda mute: log.append(("mute", mute)),
         is_call_disposed=lambda: False,
+        disarm_opening_lock=lambda reason: None,
         _room_name="cs-x",
         _workflow_run_id=7,
         _transfer_attempts=0,
