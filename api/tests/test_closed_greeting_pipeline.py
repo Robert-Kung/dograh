@@ -40,6 +40,9 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.utils.enums import EndTaskReason
 
 from api.services.observability import call_events
+from api.services.observability.call_outcome import (
+    write_call_fact as _REAL_WRITE_CALL_FACT,
+)
 from api.services.pipecat import closed_greeting as cg
 from api.services.pipecat import livekit_safetynet as sn
 from api.services.pipecat.livekit_failure_exits import SttErrorWindow
@@ -116,7 +119,9 @@ def exits(monkeypatch):
         transfer_context_handoff,
     )
 
-    seen_ = types.SimpleNamespace(refers=[], deleted=[], refer_result="success")
+    seen_ = types.SimpleNamespace(
+        refers=[], deleted=[], refer_result="success", facts=[]
+    )
 
     async def cold_transfer(room_name, destination, **kwargs):
         seen_.refers.append((room_name, destination))
@@ -130,6 +135,12 @@ def exits(monkeypatch):
     async def nothing(*args, **kwargs):
         return None
 
+    async def write_call_fact(workflow_run_id, **facts):
+        # line-missed-call-push 2.2: the persistent markers are recorded here,
+        # never written to a real DB, and never left unasserted.
+        seen_.facts.extend(facts)
+
+    monkeypatch.setattr(call_outcome, "write_call_fact", write_call_fact)
     monkeypatch.setattr(sn, "log_event", lambda event, **fields: None)
     monkeypatch.setattr(sn, "record_call_fact", nothing)
     monkeypatch.setattr(sn, "record_call_outcome", nothing)
@@ -329,6 +340,8 @@ async def test_a_the_text_is_written_out_before_the_end_frame(exits, events):
     assert events.named(cg.APPLIED_EVENT)[0]["action"] == "hangup"
     assert events.named(cg.UNPLAYED_EVENT) == []
     assert exits.refers == []
+    # line-missed-call-push〈打烊來電的落錄〉播完掛斷: the marker, not the outcome.
+    assert exits.facts == ["after_hours_hangup"]
 
 
 async def test_a2_notice_and_text_are_both_written_out(exits, events):
@@ -500,6 +513,85 @@ async def test_e_pressing_0_while_the_text_plays_keeps_the_call_with_the_ai(
     assert call.failure_exits.state.closed_end_in_progress is False
     assert len(exits.refers) == (1 if schedule is None else 0)
     assert events.named(cg.UNPLAYED_EVENT) == []
+    # line-missed-call-push〈打烊來電的落錄〉播完掛斷讓出: no hang-up marker.
+    assert "after_hours_hangup" not in exits.facts
+
+
+# ── line-missed-call-push 2.2: the hang-up marker never delays the hangup ──
+
+
+@pytest.fixture
+def db_writes(monkeypatch, exits):
+    """The real ``write_call_fact`` against a ``update_workflow_run`` double."""
+    from api.services.observability import call_outcome
+
+    monkeypatch.setattr(call_outcome, "write_call_fact", _REAL_WRITE_CALL_FACT)
+    writes = types.SimpleNamespace(calls=[], mode="ok")
+
+    async def update_workflow_run(run_id, **kwargs):
+        writes.calls.append((run_id, kwargs))
+        if writes.mode == "stuck":
+            await asyncio.Event().wait()
+        if writes.mode == "error":
+            raise RuntimeError("SENTINEL-db-said-0912345678")
+
+    monkeypatch.setattr("api.db.db_client.update_workflow_run", update_workflow_run)
+    return writes
+
+
+async def test_a_stuck_hang_up_marker_does_not_delay_the_end(db_writes, events):
+    """〈打烊落錄不影響通話〉寫入卡住不延後掛斷: the same race-case (a) timing."""
+    db_writes.mode = "stuck"
+    call = await _call(tts=_tts(), closed_greeting=CLOSED, closed_action="hangup")
+
+    recording = await _run(call, _open)
+
+    assert recording.ended
+    assert recording.segments_before_end() == [_bytes(CLOSED_MS)]
+    assert _end_reasons(recording) == [END_CALL]
+    end_at = recording.first("end_call")[1]
+    assert end_at >= recording.times("bot_stopped")[0]
+    assert end_at - recording.times("bot_stopped")[0] < 1.0
+    assert [
+        key for _, kw in db_writes.calls for key in (kw.get("annotations") or {})
+    ] == ["after_hours_hangup"]  # attempted, still pending
+    assert events.named("call_fact.write_failed") == []
+
+
+async def test_a_failed_hang_up_marker_is_reported_and_the_call_ends(
+    db_writes, events, monkeypatch
+):
+    """〈通話標記寫入失敗事件〉: error and timeout, the call ends as usual."""
+    from loguru import logger
+
+    from api.services.observability import call_outcome
+
+    lines = []
+    sink = logger.add(lambda m: lines.append(str(m)), level="DEBUG")
+    try:
+        db_writes.mode = "error"
+        call = await _call(tts=_tts(), closed_greeting=CLOSED, closed_action="hangup")
+        recording = await _run(call, _open)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert _end_reasons(recording) == [END_CALL]
+        (failed,) = events.named("call_fact.write_failed")
+        assert failed["reason"] == "error"
+        assert failed["fact"] == "after_hours_hangup"
+
+        monkeypatch.setattr(call_outcome, "CALL_FACT_WRITE_TIMEOUT_S", 0.05)
+        db_writes.mode = "stuck"
+        call = await _call(tts=_tts(), closed_greeting=CLOSED, closed_action="hangup")
+        recording = await _run(call, _open)
+        await asyncio.sleep(0.2)
+        assert _end_reasons(recording) == [END_CALL]
+        timeout = events.named("call_fact.write_failed")[1]
+        assert timeout["reason"] == "timeout"
+        assert timeout["fact"] == "after_hours_hangup"
+    finally:
+        logger.remove(sink)
+    assert not any("SENTINEL" in line for line in lines)
+    assert "SENTINEL" not in repr(list(events))
 
 
 async def test_f_the_default_sentence_plays_out_before_the_opening(exits, events):

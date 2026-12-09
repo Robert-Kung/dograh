@@ -178,7 +178,7 @@ def exits(monkeypatch):
         transfer_context_handoff,
     )
 
-    seen_ = types.SimpleNamespace(refers=[])
+    seen_ = types.SimpleNamespace(refers=[], facts=[])
 
     async def cold_transfer(room_name, destination, **kwargs):
         seen_.refers.append((room_name, destination))
@@ -187,6 +187,12 @@ def exits(monkeypatch):
     async def nothing(*args, **kwargs):
         return None
 
+    async def write_call_fact(workflow_run_id, **facts):
+        # line-missed-call-push 2.2: the persistent markers are recorded here,
+        # never written to a real DB, and never left unasserted.
+        seen_.facts.extend(facts)
+
+    monkeypatch.setattr(call_outcome, "write_call_fact", write_call_fact)
     monkeypatch.setattr(sn, "log_event", lambda event, **fields: None)
     monkeypatch.setattr(sn, "record_call_fact", nothing)
     monkeypatch.setattr(sn, "record_call_outcome", nothing)
