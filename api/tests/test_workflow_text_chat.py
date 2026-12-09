@@ -1339,6 +1339,102 @@ async def test_text_chat_empty_llm_turn_gets_fallback_reply(
 
 
 @pytest.mark.asyncio
+async def test_text_chat_empty_end_node_turn_gets_farewell_not_reprompt(
+    db_session,
+    async_session,
+    test_client_factory,
+):
+    """end-node-no-reprompt AC6：轉入結束節點後那輪為空，回覆是固定道別句而不是再提示。"""
+    workflow_definition = {
+        "nodes": [
+            {
+                "id": "start",
+                "type": "startCall",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "name": "Start",
+                    "prompt": "You are a helpful assistant.",
+                    "is_start": True,
+                    "allow_interrupt": False,
+                    "add_global_prompt": False,
+                    "greeting_type": "text",
+                    "greeting": "Welcome.",
+                },
+            },
+            {
+                "id": "end",
+                "type": "endCall",
+                "position": {"x": 0, "y": 200},
+                "data": {
+                    "name": "End",
+                    "prompt": "Say goodbye.",
+                    "is_end": True,
+                    "allow_interrupt": False,
+                    "add_global_prompt": False,
+                },
+            },
+        ],
+        "edges": [
+            {
+                "id": "start-end",
+                "source": "start",
+                "target": "end",
+                "data": {
+                    "label": "Finish",
+                    "condition": "The caller has no more questions.",
+                },
+            }
+        ],
+    }
+    user, workflow = await _create_user_and_workflow(
+        db_session,
+        async_session,
+        workflow_definition=workflow_definition,
+        suffix="empty-end-turn",
+    )
+    # 結束節點那輪 Mock LLM 已無腳本，回空。
+    llm_responses = [
+        MockLLMService(mock_steps=[], chunk_delay=0.001),
+        MockLLMService(
+            mock_steps=[
+                MockLLMService.create_function_call_chunks(
+                    "finish", {}, tool_call_id="call_finish"
+                ),
+            ],
+            chunk_delay=0.001,
+        ),
+    ]
+
+    async with test_client_factory(user) as client:
+        with (
+            patch(
+                "api.services.workflow.text_chat_runner.create_llm_service",
+                side_effect=llm_responses,
+            ),
+            patch(
+                "api.services.workflow.text_chat_runner.db_client.has_active_recordings",
+                new=AsyncMock(return_value=False),
+            ),
+        ):
+            created = (
+                await client.post(
+                    f"/api/v1/workflow/{workflow.id}/text-chat/sessions", json={}
+                )
+            ).json()
+            message_response = await client.post(
+                f"/api/v1/workflow/{workflow.id}/text-chat/sessions/{created['workflow_run_id']}/messages",
+                json={"text": "沒有了，謝謝", "expected_revision": created["revision"]},
+            )
+
+    assert message_response.status_code == 200
+    payload = message_response.json()
+    assert payload["checkpoint"]["current_node_id"] == "end"
+    reply = payload["session_data"]["turns"][1]["assistant_message"]["text"]
+    assert EMPTY_LLM_TURN_FALLBACK_TEXT not in reply
+    assert reply == "感謝您的來電，祝您有美好的一天，再見。"
+
+
+@pytest.mark.asyncio
 async def test_text_chat_runs_workflow_without_creator(
     db_session,
     async_session,

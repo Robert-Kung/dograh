@@ -29,6 +29,11 @@ from pipecat.utils.enums import EndTaskReason
 from api.db import db_client
 from api.enums import ToolCategory, WorkflowRunMode
 from api.services.pipecat.audio_playback import play_audio
+from api.services.pipecat.empty_llm_turn_fallback import (
+    PHASE_CONVERSATION,
+    PHASE_END_NODE,
+    PHASE_ENDING,
+)
 from api.services.workflow.workflow_graph import Node, WorkflowGraph
 
 if TYPE_CHECKING:
@@ -1186,6 +1191,18 @@ class PipecatEngine:
     def is_call_disposed(self):
         """Check whether a call has been disposed by the engine"""
         return self._call_disposed
+
+    def empty_turn_phase(self) -> str:
+        """空輪補話處理器用的通話狀態（end-node-no-reprompt）。
+
+        結束節點且已決定結束 → 補道別；其他路徑已決定結束 → 不補；其餘（含停在
+        結束節點但未結束，例如轉移中途出錯）照對話中的規則。
+        """
+        if not self._call_disposed:
+            return PHASE_CONVERSATION
+        if self._current_node is not None and self._current_node.is_end:
+            return PHASE_END_NODE
+        return PHASE_ENDING
 
     async def get_gathered_context(self) -> dict:
         """Get the gathered context including extracted variables."""

@@ -23,6 +23,10 @@ try:
 
     from api.services.pipecat.empty_llm_turn_fallback import (
         EMPTY_LLM_TURN_FALLBACK_TEXT,
+        END_NODE_FAREWELL_TEXT,
+        PHASE_CONVERSATION,
+        PHASE_END_NODE,
+        PHASE_ENDING,
         CallerBargeInFrame,
         EmptyLLMTurnFallbackProcessor,
     )
@@ -34,8 +38,8 @@ except ImportError:
 pytestmark = pytest.mark.skipif(not PIPECAT, reason="pipecat runtime not installed")
 
 
-def _processor():
-    proc = EmptyLLMTurnFallbackProcessor()
+def _processor(**kwargs):
+    proc = EmptyLLMTurnFallbackProcessor(**kwargs)
     pushed = []
 
     async def fake_push(frame, direction=FrameDirection.DOWNSTREAM):
@@ -336,3 +340,100 @@ async def test_press_zero_before_first_token_sends_no_fallback_through_real_pipe
         "前提：被取消的 LLM 輪仍推出 End"
     )
     assert _fallbacks(down) == []
+
+
+# ── end-node-no-reprompt：依通話狀態選補話 ──
+
+
+def _texts(pushed):
+    return [f.text for f in _fallbacks(pushed)]
+
+
+async def test_conversation_phase_keeps_reprompt_once_then_silence():
+    """AC3：對話中（含停在結束節點但未結束）連續兩個空輪：再提示一次、第二次沉默。"""
+    proc, pushed = _processor(phase=lambda: PHASE_CONVERSATION)
+    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+    assert _texts(pushed) == [EMPTY_LLM_TURN_FALLBACK_TEXT]
+
+
+async def test_end_node_phase_says_farewell_on_every_empty_turn():
+    """AC3：已結束的結束節點，每個空輪都補固定道別句，不出現再提示。"""
+    proc, pushed = _processor(phase=lambda: PHASE_END_NODE)
+    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+    assert _texts(pushed) == [END_NODE_FAREWELL_TEXT, END_NODE_FAREWELL_TEXT]
+    farewell = _fallbacks(pushed)[0]
+    assert farewell.append_to_context and farewell.persist_to_logs
+
+
+async def test_end_node_farewell_does_not_spend_the_reprompt():
+    """結束節點的道別不改變連續空輪計數：之後回到對話中的空輪仍會再提示一次。"""
+    phases = iter([PHASE_END_NODE, PHASE_CONVERSATION])
+    proc, pushed = _processor(phase=lambda: next(phases))
+    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+    assert _texts(pushed) == [END_NODE_FAREWELL_TEXT, EMPTY_LLM_TURN_FALLBACK_TEXT]
+
+
+async def test_end_node_turn_with_text_is_left_alone():
+    """AC2：結束節點那輪有道別文字時不補任何話。"""
+    proc, pushed = _processor(phase=lambda: PHASE_END_NODE)
+    await _feed(
+        proc,
+        LLMFullResponseStartFrame(),
+        LLMTextFrame("謝謝您，再見。"),
+        LLMFullResponseEndFrame(),
+    )
+    assert _fallbacks(pushed) == []
+
+
+async def test_ending_phase_adds_nothing():
+    """AC4：其他路徑已決定結束時，空輪不補任何話。"""
+    proc, pushed = _processor(phase=lambda: PHASE_ENDING)
+    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+    assert _fallbacks(pushed) == []
+
+
+async def test_phase_is_queried_only_for_empty_turns():
+    calls = []
+
+    def phase():
+        calls.append(1)
+        return PHASE_END_NODE
+
+    proc, _ = _processor(phase=phase)
+    await _feed(
+        proc,
+        LLMFullResponseStartFrame(),
+        LLMTextFrame("好的"),
+        LLMFullResponseEndFrame(),
+    )
+    assert calls == []
+    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+    assert calls == [1]
+
+
+async def test_without_phase_output_matches_explicit_conversation():
+    """AC5：未注入時與對話中逐 frame 相同。"""
+    frames = [
+        LLMFullResponseStartFrame(),
+        LLMFullResponseEndFrame(),
+        LLMFullResponseStartFrame(),
+        LLMFullResponseEndFrame(),
+        LLMFullResponseStartFrame(),
+        LLMTextFrame("您好"),
+        LLMFullResponseEndFrame(),
+        LLMFullResponseStartFrame(),
+        LLMFullResponseEndFrame(),
+    ]
+    plain, plain_pushed = _processor()
+    injected, injected_pushed = _processor(phase=lambda: PHASE_CONVERSATION)
+    await _feed(plain, *frames)
+    await _feed(injected, *frames)
+
+    def describe(pushed):
+        return [(type(f).__name__, getattr(f, "text", None)) for f in pushed]
+
+    assert describe(plain_pushed) == describe(injected_pushed)
+    assert _texts(plain_pushed) == [EMPTY_LLM_TURN_FALLBACK_TEXT] * 2
