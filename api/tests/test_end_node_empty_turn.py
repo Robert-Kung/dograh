@@ -9,7 +9,11 @@
 處理器與 TTS 之間的記錄器記下 EndFrame 之前送往 TTS 的每個 ``TTSSpeakFrame``。
 """
 
+import ast
 import asyncio
+import inspect
+import textwrap
+import types
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -237,8 +241,10 @@ async def test_mixed_turn_into_end_node_is_observed(simple_workflow: WorkflowGra
 
     await _run(engine, task)
 
-    print(f"steps={llm.get_current_step()} events={to_tts.events}")
-    assert EMPTY_LLM_TURN_FALLBACK_TEXT not in to_tts.spoken_before_end()
+    observed = f"steps={llm.get_current_step()} events={to_tts.events}"
+    # 結束節點那輪沒生成就是 design Open Questions 2 的競態重現：另開 change。
+    assert to_tts.llm_ends_before_end() == 2, observed
+    assert EMPTY_LLM_TURN_FALLBACK_TEXT not in to_tts.spoken_before_end(), observed
 
 
 @pytest.mark.asyncio
@@ -293,3 +299,50 @@ def test_empty_turn_phase(simple_workflow, node_id, disposed, expected):
     """design D2：結束節點須同時已決定結束才補道別。"""
     engine = _engine_at(simple_workflow, node_id, disposed)
     assert engine.empty_turn_phase() == expected
+
+
+# ── 語音管線的 production 接線 ──
+
+
+def test_build_pipeline_hands_the_phase_to_the_fallback():
+    import api.services.pipecat.pipeline_builder as pb
+
+    transport = types.SimpleNamespace(input=object, output=object)
+    captured = {}
+
+    def phase():
+        return PHASE_CONVERSATION
+
+    with patch.object(pb, "Pipeline", lambda p: captured.setdefault("p", p)):
+        pb.build_pipeline(
+            transport,
+            object(),
+            object(),
+            object(),
+            object(),
+            object(),
+            object(),
+            object(),
+            object(),
+            empty_turn_phase=phase,
+        )
+    [fallback] = [
+        p for p in captured["p"] if isinstance(p, EmptyLLMTurnFallbackProcessor)
+    ]
+    assert fallback._phase is phase
+
+
+def test_run_pipeline_passes_the_engine_phase_to_build_pipeline():
+    from api.services.pipecat import run_pipeline
+
+    tree = ast.parse(
+        textwrap.dedent(inspect.getsource(run_pipeline._run_pipeline_impl))
+    )
+    [build] = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "build_pipeline"
+    ]
+    kwargs = {k.arg: ast.unparse(k.value) for k in build.keywords}
+    assert kwargs.get("empty_turn_phase") == "engine.empty_turn_phase"

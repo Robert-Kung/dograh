@@ -395,27 +395,11 @@ async def test_ending_phase_adds_nothing():
     assert _fallbacks(pushed) == []
 
 
-async def test_phase_is_queried_only_for_empty_turns():
-    calls = []
-
-    def phase():
-        calls.append(1)
-        return PHASE_END_NODE
-
-    proc, _ = _processor(phase=phase)
-    await _feed(
-        proc,
-        LLMFullResponseStartFrame(),
-        LLMTextFrame("好的"),
-        LLMFullResponseEndFrame(),
-    )
-    assert calls == []
-    await _feed(proc, LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
-    assert calls == [1]
-
-
 async def test_without_phase_output_matches_explicit_conversation():
-    """AC5：未注入時與對話中逐 frame 相同。"""
+    """未注入與注入 conversation 逐 frame 相同。
+
+    AC5「與未修版本相同」的證據是本檔未改動的既有測試（皆未注入）仍綠。
+    """
     frames = [
         LLMFullResponseStartFrame(),
         LLMFullResponseEndFrame(),

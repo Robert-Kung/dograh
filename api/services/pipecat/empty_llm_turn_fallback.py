@@ -37,8 +37,9 @@ LLM 的 input task 依序轉送，早於被取消那輪的 End 抵達。標記�
   話術由那條路徑負責，空輪不補任何話。
 """
 
-from typing import Callable
+from collections.abc import Callable
 
+from loguru import logger
 from pipecat.frames.frames import (
     Frame,
     FunctionCallInProgressFrame,
@@ -118,12 +119,16 @@ class EmptyLLMTurnFallbackProcessor(FrameProcessor):
                 return
             phase = self._phase() if self._phase else PHASE_CONVERSATION
             if phase == PHASE_END_NODE:
+                logger.info("empty LLM turn at the end node: saying the farewell")
                 await self._say(END_NODE_FAREWELL_TEXT)
             elif phase == PHASE_ENDING:
-                return
+                logger.info("empty LLM turn after the call was ended: adding nothing")
             elif not self._fell_back_last_turn:
+                logger.info("empty LLM turn: asking the caller to repeat")
                 self._fell_back_last_turn = True
                 await self._say(self._fallback_text)
+            else:
+                logger.info("second empty LLM turn in a row: staying silent")
 
     async def _say(self, text: str) -> None:
         await self.push_frame(
