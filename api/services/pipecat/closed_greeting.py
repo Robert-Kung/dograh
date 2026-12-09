@@ -21,11 +21,16 @@ C4: every failure here degrades to the open-hours opening or to "answer as
 usual" — nothing in this module ends a call without the closed text having
 played. C6: the settings are read as untrusted (:func:`opening_settings`), and
 no event, log line or exception carries the closed text.
+
+Waiting for the recording notice to play (:func:`wait_notice_played`) is
+shared with the open-hours AI first turn (:func:`notice_waiter`,
+opening-greeting-intro D2): an LLM first turn goes straight to the LLM and
+would otherwise overtake the notice still on its way down the pipeline.
 """
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Optional
@@ -229,6 +234,20 @@ def _transfer_attempts(engine) -> int:
     return getattr(engine, "_transfer_attempts", 0)
 
 
+def _yield_check(engine) -> Callable[[], bool]:
+    """True once a transfer started after this call, or the call is ending."""
+    attempts = _transfer_attempts(engine)
+
+    def yielded() -> bool:
+        return (
+            _transfer_attempts(engine) != attempts
+            or _transfer_in_progress(engine)
+            or engine.is_call_disposed()
+        )
+
+    return yielded
+
+
 class _Played:
     """How one ``speak_and_wait`` went."""
 
@@ -238,6 +257,40 @@ class _Played:
     TTS_UNAVAILABLE = "tts_unavailable"
     START_TIMEOUT = "start_timeout"
     PLAYBACK_STALLED = "playback_stalled"
+
+
+async def wait_notice_played(
+    state, notice: NoticeMark, *, yielded: Callable[[], bool]
+) -> str:
+    """Wait until the queued recording notice itself has played.
+
+    :attr:`_Played.PLAYED` when it played, or when no notice was queued
+    (nothing to wait for); :attr:`_Played.YIELDED` when a transfer started or
+    the call is ending (``yielded`` is checked on every wake-up);
+    :attr:`_Played.TTS_UNAVAILABLE` when TTS went down meanwhile (the
+    safetynet already owns the call); :attr:`_Played.NOTICE_UNCONFIRMED` when
+    it did not start or stalled within the safetynet's playback bounds.
+    """
+    if not notice.queued or notice.started_mark is None:
+        return _Played.PLAYED
+
+    def abort() -> bool:
+        return state.tts_unavailable or yielded()
+
+    outcome = await state.playback.wait_played(
+        started_mark=notice.started_mark,
+        user_mark=_NEVER,
+        start_timeout=state.playback_start_timeout,
+        gap_timeout=state.playback_gap_timeout,
+        abort=abort,
+    )
+    if yielded():
+        return _Played.YIELDED
+    if outcome is PlaybackOutcome.ABORTED and state.tts_unavailable:
+        return _Played.TTS_UNAVAILABLE
+    if outcome is not PlaybackOutcome.PLAYED:
+        return _Played.NOTICE_UNCONFIRMED
+    return _Played.PLAYED
 
 
 async def speak_and_wait(
@@ -252,34 +305,24 @@ async def speak_and_wait(
     """Speak ``text`` and wait until that sentence itself has played (E5 R2).
 
     With the recording notice queued first, the notice is waited for before
-    the text is queued, so the two are two separate bot utterances and the
-    notice finishing is never taken for the text. A notice that is not
-    confirmed played returns :attr:`_Played.NOTICE_UNCONFIRMED` before
-    anything is queued. No interruption is sent (there is no turn to cut at
-    the opening). ``yielded`` is checked on every wake-up: a transfer started
-    or the call ending stops the wait. ``limit_seconds`` bounds the wait from
-    the text being queued (timeouts count as a stall).
+    the text is queued (:func:`wait_notice_played`), so the two are two
+    separate bot utterances and the notice finishing is never taken for the
+    text. A notice that is not confirmed played returns
+    :attr:`_Played.NOTICE_UNCONFIRMED` before anything is queued; TTS going
+    down during the notice returns :attr:`_Played.TTS_UNAVAILABLE` (the text
+    would not play either). No interruption is sent (there is no turn to cut
+    at the opening). ``yielded`` is checked on every wake-up: a transfer
+    started or the call ending stops the wait. ``limit_seconds`` bounds the
+    wait from the text being queued (timeouts count as a stall).
     """
     tracker = state.playback
 
     def abort() -> bool:
         return state.tts_unavailable or yielded()
 
-    if notice.queued and notice.started_mark is not None:
-        outcome = await tracker.wait_played(
-            started_mark=notice.started_mark,
-            user_mark=_NEVER,
-            start_timeout=state.playback_start_timeout,
-            gap_timeout=state.playback_gap_timeout,
-            abort=abort,
-        )
-        if yielded():
-            return _Played.YIELDED
-        if outcome is PlaybackOutcome.ABORTED and state.tts_unavailable:
-            # TTS went down during the notice: the text would not play either.
-            return _Played.TTS_UNAVAILABLE
-        if outcome is not PlaybackOutcome.PLAYED:
-            return _Played.NOTICE_UNCONFIRMED
+    ahead = await wait_notice_played(state, notice, yielded=yielded)
+    if ahead != _Played.PLAYED:
+        return ahead
 
     from pipecat.frames.frames import TTSSpeakFrame
 
@@ -313,6 +356,51 @@ def _can_confirm_playback(exits) -> bool:
         and getattr(exits, "state", None) is not None
         and getattr(exits, "watchdog", None) is not None
     )
+
+
+def notice_waiter(
+    engine, exits, notice: NoticeMark
+) -> Optional[Callable[[], Awaitable[bool]]]:
+    """What an open-hours AI first turn waits on (opening-greeting-intro D2).
+
+    The returned callable waits for the recording notice to play and says
+    whether the first turn may be queued: yes once it played, and yes when it
+    is not confirmed within the safetynet's playback bounds (C4: late rather
+    than silent); no when a transfer started or the call is ending (that path
+    owns what comes next) and no when TTS went down meanwhile (the safetynet
+    already took the call — a first turn would race it for the exit).
+
+    None — no wait — when no notice was queued (the opening is unchanged) or
+    the call cannot confirm playback (no safetynet watchdog: a deployment
+    defect, outside the ordering guarantee; logged).
+    """
+    if not notice.queued:
+        return None
+    if not _can_confirm_playback(exits) or notice.started_mark is None:
+        logger.info(
+            "recording notice queued but this call has no safetynet watchdog; "
+            "the AI first turn is not held for it"
+        )
+        return None
+    yielded = _yield_check(engine)
+
+    async def wait() -> bool:
+        try:
+            ahead = await wait_notice_played(exits.state, notice, yielded=yielded)
+        except Exception as e:  # noqa: BLE001 - the opening must still come (C4)
+            logger.warning(
+                f"waiting for the recording notice failed: {type(e).__name__}"
+            )
+            return True
+        if ahead == _Played.PLAYED:
+            return True
+        if ahead == _Played.NOTICE_UNCONFIRMED:
+            logger.info("recording notice not confirmed played; AI first turn follows")
+            return True
+        logger.info(f"AI first turn not queued: {ahead} while the notice played")
+        return False
+
+    return wait
 
 
 async def queue_closed_opening(
@@ -360,11 +448,12 @@ async def _queue_text(engine, text: str) -> None:
     await engine.task.queue_frame(TTSSpeakFrame(text, append_to_context=True))
 
 
-async def _original_opening(engine) -> None:
+async def _original_opening(engine, *, after_system_speech: bool = False) -> None:
     await engine.queue_node_opening(
         node_id=engine.workflow.start_node_id,
         previous_node_id=None,
         generate_if_no_greeting=True,
+        after_system_speech=after_system_speech,
     )
 
 
@@ -384,14 +473,7 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         await _original_opening(engine)
         return
 
-    attempts = _transfer_attempts(engine)
-
-    def yielded() -> bool:
-        return (
-            _transfer_attempts(engine) != attempts
-            or _transfer_in_progress(engine)
-            or engine.is_call_disposed()
-        )
+    yielded = _yield_check(engine)
 
     engine.set_mute_pipeline(True)
     try:
@@ -420,7 +502,9 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         return
     if played != _Played.PLAYED:
         logger.info(f"closed-hours default sentence {played}; opening follows")
-    await _original_opening(engine)
+    # opening-greeting-intro R3a: the opening drops its leading greeting only
+    # when the default sentence is known to have played ahead of it.
+    await _original_opening(engine, after_system_speech=played == _Played.PLAYED)
 
 
 async def play_closed_and_hang_up(
@@ -441,14 +525,7 @@ async def play_closed_and_hang_up(
     state = exits.state
     watchdog = exits.watchdog
     started = time.monotonic()
-    attempts = _transfer_attempts(engine)
-
-    def yielded() -> bool:
-        return (
-            _transfer_attempts(engine) != attempts
-            or _transfer_in_progress(engine)
-            or engine.is_call_disposed()
-        )
+    yielded = _yield_check(engine)
 
     def give_back() -> None:
         state.closed_end_in_progress = False

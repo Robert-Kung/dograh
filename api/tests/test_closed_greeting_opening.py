@@ -192,10 +192,14 @@ async def test_open_livekit_call_opens_exactly_as_before(monkeypatch):
         "set_node",
         "queue_node_opening",
     ]
+    # opening-greeting-intro: the notice was queued, so a text greeting drops
+    # its greeting word; this call has no watchdog, so nothing is waited for.
     assert call.log[-1][1] == {
         "node_id": "start",
         "previous_node_id": None,
         "generate_if_no_greeting": True,
+        "after_system_speech": True,
+        "wait_before_generation": None,
     }
 
 
