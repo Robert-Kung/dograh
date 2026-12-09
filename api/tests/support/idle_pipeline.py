@@ -334,12 +334,16 @@ async def build_idle_call(
     idle_timeout: float = IDLE_TIMEOUT,
     is_realtime: bool = False,
     press0_config: Optional[dict] = None,
+    upstream: Optional[list[FrameProcessor]] = None,
 ) -> IdleCall:
     """Assemble the call the way ``_run_pipeline_impl`` does, around mocks.
 
     ``press0_config``: a transfer tool config; with it the real press-0 gate
     sits where the transport input hands frames on (after :class:`Caller`,
     which stands in for the input), so a test can press 0.
+    ``upstream``: processors placed where STT sits (after the input and the
+    press-0 gate, ahead of the user aggregator and the LLM) — e.g. one that
+    holds frames back the way an STT still connecting does.
     """
     workflow_run = workflow_run if workflow_run is not None else livekit_run()
     livekit = workflow_run.mode == WorkflowRunMode.LIVEKIT.value
@@ -451,18 +455,20 @@ async def build_idle_call(
                 config=press0_config,
             )
         ]
+    assistant_aggregator = aggregators.assistant()
     pipeline = Pipeline(
         [
             transport.input(),
             caller,
             *gate,
+            *(upstream or []),
             user_aggregator,
             *llm_stage,
             EmptyLLMTurnFallbackProcessor(),
             tts,
             output,
             _OutputTap(recording),
-            aggregators.assistant(),
+            assistant_aggregator,
         ]
     )
     task = PipelineWorker(pipeline, params=PipelineParams(), enable_rtvi=False)
@@ -482,6 +488,7 @@ async def build_idle_call(
         failure_exits=failure_exits,
         idle_handler=idle_handler,
         user_aggregator=user_aggregator,
+        assistant_aggregator=assistant_aggregator,
     )
     return call
 

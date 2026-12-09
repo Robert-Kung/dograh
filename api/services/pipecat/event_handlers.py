@@ -10,7 +10,11 @@ from api.services.ccp import call_meta, smoke
 from api.services.integrations import IntegrationRuntimeSession
 from api.services.pipecat.audio_config import AudioConfig
 from api.services.pipecat.audio_playback import play_audio_loop
-from api.services.pipecat.closed_greeting import NoticeMark, OpeningCheck
+from api.services.pipecat.closed_greeting import (
+    NoticeMark,
+    OpeningCheck,
+    notice_waiter,
+)
 from api.services.pipecat.in_memory_buffers import (
     InMemoryLogsBuffer,
     InMemoryRecordingBuffers,
@@ -175,14 +179,21 @@ def register_event_handlers(
                         f"{list(fetch_result.keys())}"
                     )
 
-            # S-L8-RECORD: the recording notice precedes the greeting — both
-            # go through the same FIFO task.queue_frame, so ordering holds.
-            # The bot-speech count before it lets the closed opening tell the
-            # notice's playback from its own (r3b-closed-greeting E5).
+            # S-L8-RECORD: the recording notice precedes the greeting. A text
+            # greeting rides the same FIFO task.queue_frame, so it follows on
+            # its own; an LLM first turn goes straight to the LLM and waits
+            # for the notice to play (opening-greeting-intro D2). The
+            # bot-speech count before the notice tells its playback from what
+            # follows (r3b-closed-greeting E5).
             state = getattr(failure_exits, "state", None)
             pre_notice_mark = state.playback.started if state is not None else None
             if consent_gate is not None:
                 await consent_gate.play_notice()
+            notice = NoticeMark(
+                queued=consent_gate is not None and consent_gate.notice_queued,
+                greets=consent_gate is not None and consent_gate.notice_greets,
+                started_mark=pre_notice_mark,
+            )
 
             closed = opening_check is not None and await opening_check.closed()
 
@@ -190,18 +201,14 @@ def register_event_handlers(
             # so that render_template() has the complete _call_context_vars.
             await engine.set_node(engine.workflow.start_node_id)
             if closed:
-                await engine.queue_closed_opening(
-                    exits=failure_exits,
-                    notice=NoticeMark(
-                        queued=consent_gate is not None and consent_gate.notice_queued,
-                        started_mark=pre_notice_mark,
-                    ),
-                )
+                await engine.queue_closed_opening(exits=failure_exits, notice=notice)
                 return
             await engine.queue_node_opening(
                 node_id=engine.workflow.start_node_id,
                 previous_node_id=None,
                 generate_if_no_greeting=True,
+                after_greeting=notice.greets,
+                wait_before_generation=notice_waiter(engine, failure_exits, notice),
             )
 
     def _closed_opening_applies() -> bool:
