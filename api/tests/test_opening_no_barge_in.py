@@ -39,6 +39,7 @@ from api.services.workflow.pipecat_engine import (
 from api.tests.support.idle_pipeline import (
     ScriptedTTS,
     build_idle_call,
+    other_mode_run,
     scripted_llm,
     seen,
 )
@@ -857,14 +858,51 @@ async def test_a_realtime_call_never_arms(
     assert lock_log == []
 
 
-async def test_an_opening_after_a_node_transition_is_not_locked(lock_log):
+async def test_an_opening_after_a_node_transition_leaves_the_lock_alone(lock_log):
     """Only the call's opening passes ``opening_speech_ahead``; a node entered
-    later queues its greeting as before."""
+    later queues its greeting as before and neither ends nor sets the lock."""
     call = await _call()
-    await call.engine.queue_node_opening(node_id="agent", previous_node_id="start")
+    call.engine.arm_opening_lock()
+    await call.engine.queue_node_opening(node_id="start", previous_node_id="agent")
     await call.engine.queue_node_opening(
-        node_id="start", previous_node_id=None, generate_if_no_greeting=False
+        node_id="agent", previous_node_id="start", generate_if_no_greeting=True
     )
 
-    assert call.engine._opening_lock == "unused"
-    assert lock_log == []
+    assert call.engine.opening_lock_armed
+    assert call.engine._opening_speech_ahead is None
+    assert _released(lock_log) == []
+
+
+async def test_a_web_test_call_locks_the_opening_too(
+    monkeypatch, notice_set, consent_records, exits, events, lock_log
+):
+    """A non-LIVEKIT voice call: no notice, no closed hours, no watchdog. The
+    opening is the first bot speech here, so it was not interruptible before
+    either; this pins that the lock arms and ends on the same path."""
+    call = await build_idle_call(
+        _workflow(greeting_type="text", greeting=GREETING),
+        scripted_llm(REPLY, REPLY_2),
+        workflow_run=other_mode_run(),
+        tts=_TTS(),
+        idle_timeout=30.0,
+        function_call_mute=True,
+    )
+    call.interruptions = _Interruptions(call.tts)
+    call.task.add_observer(call.interruptions)
+    connect = _wire(monkeypatch, call, livekit=False)
+
+    async def script(call):
+        await connect()
+        await seen(call, "bot_started", 1)
+        await asyncio.sleep(0.3)
+        await call.caller.says(CALLER)
+        await seen(call, "bot_stopped", 1)
+        await asyncio.sleep(0.8)
+        await _hang_up(call)
+
+    recording = await _run(call, script)
+
+    assert call.tts.received_texts[:1] == [GREETING]
+    _assert_opening_played_out_unheard(call, recording, 0)
+    assert call.engine._opening_speech_ahead == 0
+    assert _released(lock_log) == ["played"]
