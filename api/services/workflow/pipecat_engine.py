@@ -17,6 +17,7 @@ from pipecat.frames.frames import (
     EndFrame,
     FunctionCallResultProperties,
     LLMContextFrame,
+    LLMRunFrame,
     TTSSpeakFrame,
 )
 from pipecat.pipeline.worker import PipelineWorker
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 
 import asyncio
 import re
+from enum import Enum
 
 from loguru import logger
 
@@ -81,6 +83,22 @@ def strip_leading_greeting(text: str) -> str:
     """
     stripped = _LEADING_GREETING.sub("", text, count=1)
     return stripped if stripped.strip() else text
+
+
+class FirstTurn(str, Enum):
+    """What ``queue_node_opening``'s ``wait_before_generation`` decides.
+
+    NOW: queue the LLM first turn straight to the LLM (what is ahead of it
+    has played). BEHIND_QUEUED_SPEECH: queue it from the pipeline head so it
+    follows speech still queued upstream — playback was not confirmed within
+    the bound, and the queued speech may still sit ahead of the LLM (e.g. STT
+    holding it while connecting). SKIP: queue nothing (another path took the
+    call).
+    """
+
+    NOW = "now"
+    BEHIND_QUEUED_SPEECH = "behind_queued_speech"
+    SKIP = "skip"
 
 
 class PipecatEngine:
@@ -847,7 +865,7 @@ class PipecatEngine:
         previous_node_id: Optional[str] = None,
         generate_if_no_greeting: bool = False,
         after_system_speech: bool = False,
-        wait_before_generation: Optional[Callable[[], Awaitable[bool]]] = None,
+        wait_before_generation: Optional[Callable[[], Awaitable[FirstTurn]]] = None,
     ) -> Literal["none", "greeting", "llm"]:
         """Queue the opening behavior for a node.
 
@@ -862,7 +880,8 @@ class PipecatEngine:
 
         ``wait_before_generation``: awaited right before an LLM first turn is
         queued (that turn goes straight to the LLM, so it does not queue up
-        behind earlier TTS on its own); False skips the turn. Chosen here and
+        behind earlier TTS on its own); its :class:`FirstTurn` says whether
+        to queue it there, behind still-queued speech, or not at all. Chosen here and
         not by the caller because the branch depends on the rendered greeting
         and on the recording fetch (opening-greeting-intro D2).
 
@@ -922,11 +941,17 @@ class PipecatEngine:
             and self.llm is not None
             and self.context is not None
         ):
-            if (
-                wait_before_generation is not None
-                and not await wait_before_generation()
-            ):
+            turn = FirstTurn.NOW
+            if wait_before_generation is not None:
+                turn = await wait_before_generation()
+            if turn == FirstTurn.SKIP:
                 return "none"
+            if turn == FirstTurn.BEHIND_QUEUED_SPEECH and self.task is not None:
+                # From the pipeline head, behind the queued speech: the user
+                # aggregator turns the run frame into this context's turn.
+                logger.debug("Queueing initial LLM generation behind queued speech")
+                await self.task.queue_frame(LLMRunFrame())
+                return "llm"
             logger.debug("Queueing initial LLM generation for node opening")
             # Queue after the voicemail detector in the live pipeline so the
             # detector can gate initial generations when needed.

@@ -16,7 +16,7 @@ import types
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pipecat.frames.frames import LLMContextFrame, TTSSpeakFrame
+from pipecat.frames.frames import LLMContextFrame, LLMRunFrame, TTSSpeakFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 
 from api.services.pipecat import closed_greeting as cg
@@ -28,7 +28,11 @@ from api.services.workflow.dto import (
     RFNodeDTO,
     StartCallNodeData,
 )
-from api.services.workflow.pipecat_engine import PipecatEngine, strip_leading_greeting
+from api.services.workflow.pipecat_engine import (
+    FirstTurn,
+    PipecatEngine,
+    strip_leading_greeting,
+)
 from api.services.workflow.workflow_graph import WorkflowGraph
 
 # ── 2.3 the greeting word ─────────────────────────────────────────────────
@@ -104,7 +108,7 @@ async def test_a_text_greeting_drops_its_greeting_word_only_after_system_speech(
     after, spoken
 ):
     engine, queued = _engine(greeting_type="text", greeting="您好，我是 AI 客服。")
-    waiter = AsyncMock(return_value=True)
+    waiter = AsyncMock(return_value=FirstTurn.NOW)
 
     assert (
         await _open(engine, after_system_speech=after, wait_before_generation=waiter)
@@ -131,7 +135,7 @@ async def test_a_recorded_greeting_is_left_alone(monkeypatch):
 
     engine.set_fetch_recording_audio(fetch)
     engine.set_transport_output(types.SimpleNamespace(queue_frame=AsyncMock()))
-    waiter = AsyncMock(return_value=True)
+    waiter = AsyncMock(return_value=FirstTurn.NOW)
 
     assert (
         await _open(engine, after_system_speech=True, wait_before_generation=waiter)
@@ -146,7 +150,8 @@ async def test_a_recorded_greeting_is_left_alone(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("go_on", "result", "frames"), [(True, "llm", 1), (False, "none", 0)]
+    ("go_on", "result", "frames"),
+    [(FirstTurn.NOW, "llm", 1), (FirstTurn.SKIP, "none", 0)],
 )
 async def test_the_llm_first_turn_awaits_its_waiter(go_on, result, frames):
     engine, queued = _engine()
@@ -167,9 +172,20 @@ async def test_the_llm_first_turn_awaits_its_waiter(go_on, result, frames):
         assert where == "llm" and isinstance(frame, LLMContextFrame)
 
 
+async def test_an_unconfirmed_notice_queues_the_first_turn_from_the_pipeline_head():
+    """Not confirmed played: the notice may still sit upstream of the LLM, so
+    the first turn rides the same queue behind it instead of jumping in."""
+    engine, queued = _engine()
+    waiter = AsyncMock(return_value=FirstTurn.BEHIND_QUEUED_SPEECH)
+
+    assert await _open(engine, wait_before_generation=waiter) == "llm"
+    ((where, frame),) = queued
+    assert where == "task" and isinstance(frame, LLMRunFrame)
+
+
 async def test_a_greeting_rendering_empty_goes_to_the_llm_and_waits():
     engine, queued = _engine(greeting_type="text", greeting="{{caller_name}}")
-    waiter = AsyncMock(return_value=True)
+    waiter = AsyncMock(return_value=FirstTurn.NOW)
 
     assert await _open(engine, wait_before_generation=waiter) == "llm"
     waiter.assert_awaited_once()
@@ -180,7 +196,7 @@ async def test_a_failed_recording_fetch_falls_to_the_llm_and_waits():
     engine, queued = _engine(greeting_type="audio", greeting_recording_id="7")
     engine.set_fetch_recording_audio(AsyncMock(return_value=None))
     engine.set_transport_output(types.SimpleNamespace(queue_frame=AsyncMock()))
-    waiter = AsyncMock(return_value=True)
+    waiter = AsyncMock(return_value=FirstTurn.NOW)
 
     assert await _open(engine, wait_before_generation=waiter) == "llm"
     waiter.assert_awaited_once()
@@ -231,10 +247,11 @@ def test_a_call_that_cannot_confirm_playback_does_not_wait_and_says_so(
 @pytest.mark.parametrize(
     ("ahead", "go_on"),
     [
-        ("played", True),
-        ("notice_unconfirmed", True),  # late rather than silent (C4)
-        ("yielded", False),  # a transfer or the call's end owns what follows
-        ("tts_unavailable", False),  # the safetynet already took the call
+        ("played", FirstTurn.NOW),
+        # late rather than silent (C4), and still behind the queued notice
+        ("notice_unconfirmed", FirstTurn.BEHIND_QUEUED_SPEECH),
+        ("yielded", FirstTurn.SKIP),  # a transfer or the call's end owns what follows
+        ("tts_unavailable", FirstTurn.SKIP),  # the safetynet already took the call
     ],
 )
 async def test_the_waiter_says_whether_the_first_turn_may_follow(
@@ -250,7 +267,7 @@ async def test_the_waiter_says_whether_the_first_turn_may_follow(
     notice = cg.NoticeMark(queued=True, started_mark=3)
     waiter = cg.notice_waiter(_ending_engine(), _exits(), notice)
 
-    assert await waiter() is go_on
+    assert await waiter() == go_on
     assert seen["notice"] == notice
 
 
@@ -262,7 +279,45 @@ async def test_a_failing_wait_still_lets_the_first_turn_follow(monkeypatch):
     waiter = cg.notice_waiter(
         _ending_engine(), _exits(), cg.NoticeMark(queued=True, started_mark=3)
     )
-    assert await waiter() is True
+    assert await waiter() == FirstTurn.BEHIND_QUEUED_SPEECH
+
+
+@pytest.mark.parametrize(
+    ("played", "queued", "drop"),
+    [
+        (cg._Played.PLAYED, False, True),  # the default sentence played ahead
+        (cg._Played.PLAYBACK_STALLED, True, True),  # the notice is still ahead
+        (cg._Played.PLAYBACK_STALLED, False, False),  # nothing known to be ahead
+    ],
+)
+async def test_the_closed_opening_drops_its_greeting_word_when_system_speech_is_ahead(
+    monkeypatch, played, queued, drop
+):
+    """livekit-pipeline 〈開場不重複問候〉: the notice queued, or the default
+    sentence played — either one puts system speech ahead of the opening."""
+    opened = []
+
+    async def speak_and_wait(*args, **kwargs):
+        return played
+
+    async def original_opening(engine, *, after_system_speech=False):
+        opened.append(after_system_speech)
+
+    monkeypatch.setattr(cg, "speak_and_wait", speak_and_wait)
+    monkeypatch.setattr(cg, "_original_opening", original_opening)
+    engine = types.SimpleNamespace(
+        is_call_disposed=lambda: False,
+        _transfer_attempts=0,
+        set_mute_pipeline=lambda _: None,
+    )
+
+    await cg._default_then_opening(
+        engine,
+        _exits(),
+        cg.NoticeMark(queued=queued, started_mark=3 if queued else None),
+    )
+
+    assert opened == [drop]
 
 
 # ── 2.4 who passes what ───────────────────────────────────────────────────

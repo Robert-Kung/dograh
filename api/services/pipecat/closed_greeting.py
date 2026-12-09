@@ -33,7 +33,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from loguru import logger
 
@@ -41,6 +41,9 @@ from api.services.observability import call_events
 from api.services.pipecat.livekit_failure_exits import PlaybackOutcome
 from api.services.workflow.dto import CLOSED_ACTIONS, CLOSED_GREETING_MAX_CHARS
 from api.utils.background import spawn
+
+if TYPE_CHECKING:
+    from api.services.workflow.pipecat_engine import FirstTurn
 
 DEFAULT_CLOSED_GREETING = "目前為非營業時間。"
 
@@ -360,15 +363,17 @@ def _can_confirm_playback(exits) -> bool:
 
 def notice_waiter(
     engine, exits, notice: NoticeMark
-) -> Optional[Callable[[], Awaitable[bool]]]:
+) -> Optional[Callable[[], Awaitable["FirstTurn"]]]:
     """What an open-hours AI first turn waits on (opening-greeting-intro D2).
 
-    The returned callable waits for the recording notice to play and says
-    whether the first turn may be queued: yes once it played, and yes when it
-    is not confirmed within the safetynet's playback bounds (C4: late rather
-    than silent); no when a transfer started or the call is ending (that path
-    owns what comes next) and no when TTS went down meanwhile (the safetynet
-    already took the call — a first turn would race it for the exit).
+    The returned callable waits for the recording notice to play and says how
+    the first turn is queued: straight to the LLM once it played; from the
+    pipeline head, behind the notice, when playback is not confirmed within
+    the safetynet's bounds (C4: late rather than silent — and the notice may
+    still be held upstream of the LLM, so it must not be overtaken); not at
+    all when a transfer started or the call is ending (that path owns what
+    comes next) or when TTS went down meanwhile (the safetynet already took
+    the call — a first turn would race it for the exit).
 
     None — no wait — when no notice was queued (the opening is unchanged) or
     the call cannot confirm playback (no safetynet watchdog: a deployment
@@ -382,23 +387,27 @@ def notice_waiter(
             "the AI first turn is not held for it"
         )
         return None
+    from api.services.workflow.pipecat_engine import FirstTurn
+
     yielded = _yield_check(engine)
 
-    async def wait() -> bool:
+    async def wait() -> FirstTurn:
         try:
             ahead = await wait_notice_played(exits.state, notice, yielded=yielded)
         except Exception as e:  # noqa: BLE001 - the opening must still come (C4)
             logger.warning(
                 f"waiting for the recording notice failed: {type(e).__name__}"
             )
-            return True
+            return FirstTurn.BEHIND_QUEUED_SPEECH
         if ahead == _Played.PLAYED:
-            return True
+            return FirstTurn.NOW
         if ahead == _Played.NOTICE_UNCONFIRMED:
-            logger.info("recording notice not confirmed played; AI first turn follows")
-            return True
+            logger.info(
+                "recording notice not confirmed played; AI first turn queued behind it"
+            )
+            return FirstTurn.BEHIND_QUEUED_SPEECH
         logger.info(f"AI first turn not queued: {ahead} while the notice played")
-        return False
+        return FirstTurn.SKIP
 
     return wait
 
@@ -470,7 +479,9 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         greeting = engine.get_start_greeting()
         if greeting is not None and greeting[0] == "text":
             await _queue_text(engine, DEFAULT_CLOSED_GREETING)
-        await _original_opening(engine)
+            await _original_opening(engine, after_system_speech=True)
+            return
+        await _original_opening(engine, after_system_speech=notice.queued)
         return
 
     yielded = _yield_check(engine)
@@ -502,9 +513,12 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         return
     if played != _Played.PLAYED:
         logger.info(f"closed-hours default sentence {played}; opening follows")
-    # opening-greeting-intro R3a: the opening drops its leading greeting only
-    # when the default sentence is known to have played ahead of it.
-    await _original_opening(engine, after_system_speech=played == _Played.PLAYED)
+    # The opening drops its leading greeting when system speech is ahead of
+    # it: the recording notice was queued, or the default sentence is known
+    # to have played (livekit-pipeline 〈開場不重複問候〉).
+    await _original_opening(
+        engine, after_system_speech=notice.queued or played == _Played.PLAYED
+    )
 
 
 async def play_closed_and_hang_up(

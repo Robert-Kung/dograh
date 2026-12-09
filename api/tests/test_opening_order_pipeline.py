@@ -491,6 +491,27 @@ async def test_a_notice_that_does_not_start_does_not_hold_the_opening_past_the_b
     assert exits.refers == []
 
 
+async def test_a_notice_held_upstream_past_the_bound_is_not_overtaken(
+    monkeypatch, notice_set, consent_records, exits, events
+):
+    """STT holds the notice longer than the start bound: the first turn is let
+    go (C4) but queued from the pipeline head, so it still follows the notice
+    (merge review S1: going straight to the LLM it reached TTS first)."""
+    call = await _call(stt_delay=START_TIMEOUT * 3, scaled=True)
+    connect = _wire(monkeypatch, call)
+
+    recording = await _run(call, lambda c: _until_then_hang_up(2)(c, connect))
+
+    assert call.tts.received_texts[:2] == [NOTICE, REPLY]
+    starts, stops = recording.times("bot_started"), recording.times("bot_stopped")
+    assert starts[1] >= stops[0]  # no overlap
+    # It reached the LLM only once STT let the notice through, not at the bound.
+    connected_at = recording.first("connected")[1]
+    (asked_at,) = recording.times("llm_context")
+    assert asked_at - connected_at >= START_TIMEOUT * 3
+    assert exits.refers == []
+
+
 async def test_tts_down_during_the_notice_leaves_the_call_to_the_safetynet(
     monkeypatch, notice_set, consent_records, exits, events
 ):
