@@ -40,6 +40,7 @@ LLM 的 input task 依序轉送，早於被取消那輪的 End 抵達。標記�
 from collections.abc import Callable
 
 from loguru import logger
+
 from pipecat.frames.frames import (
     Frame,
     FunctionCallInProgressFrame,
