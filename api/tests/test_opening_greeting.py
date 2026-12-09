@@ -302,7 +302,7 @@ async def test_the_closed_opening_drops_its_greeting_word_only_after_a_system_gr
     async def speak_and_wait(*args, **kwargs):
         return played
 
-    async def original_opening(engine, *, after_greeting=False):
+    async def original_opening(engine, *, after_greeting=False, **_):
         opened.append(after_greeting)
 
     monkeypatch.setattr(cg, "speak_and_wait", speak_and_wait)
@@ -311,6 +311,7 @@ async def test_the_closed_opening_drops_its_greeting_word_only_after_a_system_gr
         is_call_disposed=lambda: False,
         _transfer_attempts=0,
         set_mute_pipeline=lambda _: None,
+        disarm_opening_lock=lambda reason: None,
     )
 
     await cg._default_then_opening(
@@ -363,6 +364,7 @@ async def test_the_closed_opening_follows_the_notice_greeting_whatever_the_defau
         set_mute_pipeline=lambda mute: None,
         is_call_disposed=lambda: False,
         _transfer_attempts=0,
+        disarm_opening_lock=lambda reason: None,
     )
 
     await cg._default_then_opening(

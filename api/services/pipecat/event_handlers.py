@@ -20,6 +20,10 @@ from api.services.pipecat.in_memory_buffers import (
     InMemoryRecordingBuffers,
 )
 from api.services.pipecat.livekit_call_events import LiveKitCallEvents
+from api.services.pipecat.livekit_failure_exits import (
+    ErrorSource,
+    classify_error_source,
+)
 from api.services.pipecat.pipeline_metrics_aggregator import PipelineMetricsAggregator
 from api.services.pipecat.tracing_config import get_trace_url
 from api.services.posthog_client import capture_event
@@ -187,29 +191,44 @@ def register_event_handlers(
             # follows (r3b-closed-greeting E5).
             state = getattr(failure_exits, "state", None)
             pre_notice_mark = state.playback.started if state is not None else None
-            if consent_gate is not None:
-                await consent_gate.play_notice()
-            notice = NoticeMark(
-                queued=consent_gate is not None and consent_gate.notice_queued,
-                greets=consent_gate is not None and consent_gate.notice_greets,
-                started_mark=pre_notice_mark,
-            )
+            # opening-no-barge-in D3: the caller is not heard until the start
+            # node's opening has played. Armed before the notice, so the lock
+            # counts every sentence ahead of the opening; the opening queued
+            # below says where it ends. Realtime calls keep their opening.
+            if engine.node_has_greeting(engine.workflow.start_node_id) and not (
+                failure_exits is not None and failure_exits.is_realtime
+            ):
+                engine.arm_opening_lock()
+            try:
+                if consent_gate is not None:
+                    await consent_gate.play_notice()
+                notice = NoticeMark(
+                    queued=consent_gate is not None and consent_gate.notice_queued,
+                    greets=consent_gate is not None and consent_gate.notice_greets,
+                    started_mark=pre_notice_mark,
+                )
 
-            closed = opening_check is not None and await opening_check.closed()
+                closed = opening_check is not None and await opening_check.closed()
 
-            # Set the start node now (after pre-call fetch data is merged)
-            # so that render_template() has the complete _call_context_vars.
-            await engine.set_node(engine.workflow.start_node_id)
-            if closed:
-                await engine.queue_closed_opening(exits=failure_exits, notice=notice)
-                return
-            await engine.queue_node_opening(
-                node_id=engine.workflow.start_node_id,
-                previous_node_id=None,
-                generate_if_no_greeting=True,
-                after_greeting=notice.greets,
-                wait_before_generation=notice_waiter(engine, failure_exits, notice),
-            )
+                # Set the start node now (after pre-call fetch data is merged)
+                # so that render_template() has the complete _call_context_vars.
+                await engine.set_node(engine.workflow.start_node_id)
+                if closed:
+                    await engine.queue_closed_opening(
+                        exits=failure_exits, notice=notice
+                    )
+                    return
+                await engine.queue_node_opening(
+                    node_id=engine.workflow.start_node_id,
+                    previous_node_id=None,
+                    generate_if_no_greeting=True,
+                    after_greeting=notice.greets,
+                    wait_before_generation=notice_waiter(engine, failure_exits, notice),
+                    opening_speech_ahead=1 if notice.queued else 0,
+                )
+            except Exception:
+                engine.disarm_opening_lock("exception")
+                raise
 
     def _closed_opening_applies() -> bool:
         """LIVEKIT streaming calls only (spec〈打烊開場的適用範圍〉).
@@ -272,6 +291,13 @@ def register_event_handlers(
     @task.event_handler("on_pipeline_error")
     async def on_pipeline_error(_task: PipelineWorker, frame: Frame):
         logger.warning(f"Pipeline error for workflow run {workflow_run_id}: {frame}")
+        if getattr(frame, "fatal", False) or (
+            classify_error_source(frame) is ErrorSource.TTS
+        ):
+            # opening-no-barge-in D4: the opening may not play; never keep
+            # the caller muted behind it. Other non-fatal errors (an STT
+            # reconnect) leave the lock as is.
+            engine.disarm_opening_lock("error")
         if safetynet_watchdog is not None and not getattr(frame, "fatal", False):
             # la-only-go-live D9: a non-fatal error is not a reason to hang up.
             # Cancelling here cut the caller off on the first STT reconnect

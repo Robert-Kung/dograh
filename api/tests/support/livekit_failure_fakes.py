@@ -121,6 +121,9 @@ class FakeEngine:
     def entries(self, kind):
         return [e for e in self.log if e[0] == kind]
 
+    def disarm_opening_lock(self, reason):
+        pass
+
 
 def make_call(services, refer, *, tts="healthy"):
     """A watchdog built the way run_pipeline builds it, with a fake engine."""

@@ -442,6 +442,9 @@ async def queue_closed_opening(
     )
 
     if settings.text is not None:
+        # opening-no-barge-in: the closed text replaces the opening (or ends
+        # the call); the opening lock does not cover it.
+        engine.disarm_opening_lock("closed_text")
         if action == ACTION_HANGUP:
             await play_closed_and_hang_up(engine, exits, settings.text, notice)
             return
@@ -459,12 +462,15 @@ async def _queue_text(engine, text: str) -> None:
     await engine.task.queue_frame(TTSSpeakFrame(text, append_to_context=True))
 
 
-async def _original_opening(engine, *, after_greeting: bool = False) -> None:
+async def _original_opening(
+    engine, *, after_greeting: bool = False, opening_speech_ahead: Optional[int] = None
+) -> None:
     await engine.queue_node_opening(
         node_id=engine.workflow.start_node_id,
         previous_node_id=None,
         generate_if_no_greeting=True,
         after_greeting=after_greeting,
+        opening_speech_ahead=opening_speech_ahead,
     )
 
 
@@ -476,21 +482,34 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
     the opening starts only once the sentence has played. The caller is
     muted meanwhile. Without playback confirmation the sentence is only
     played ahead of a text greeting (same TTS queue, so ordered).
+
+    The opening lock (opening-no-barge-in D3) is told how many sentences
+    precede the opening only when that count is sure: the sentence confirmed
+    played on the first try. Otherwise a sentence without audio would never
+    stop, so the lock goes before the opening is queued.
     """
+    notice_ahead = 1 if notice.queued else 0
     if exits is None:
         greeting = engine.get_start_greeting()
         if greeting is not None and greeting[0] == "text":
             await _queue_text(engine, DEFAULT_CLOSED_GREETING)
-            await _original_opening(engine, after_greeting=notice.greets)
+            await _original_opening(
+                engine,
+                after_greeting=notice.greets,
+                opening_speech_ahead=notice_ahead + 1,
+            )
             return
-        await _original_opening(engine, after_greeting=notice.greets)
+        await _original_opening(
+            engine, after_greeting=notice.greets, opening_speech_ahead=notice_ahead
+        )
         return
 
     yielded = _yield_check(engine)
 
+    first = None
     engine.set_mute_pipeline(True)
     try:
-        played = await speak_and_wait(
+        played = first = await speak_and_wait(
             engine, exits.state, DEFAULT_CLOSED_GREETING, notice, yielded=yielded
         )
         if played == _Played.NOTICE_UNCONFIRMED:
@@ -515,11 +534,18 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         return
     if played != _Played.PLAYED:
         logger.info(f"closed-hours default sentence {played}; opening follows")
+    speech_ahead = None
+    if first == _Played.PLAYED:
+        speech_ahead = notice_ahead + 1
+    else:
+        engine.disarm_opening_lock("closed_unconfirmed")
     # The opening drops its leading greeting only when system speech ahead
     # of it already greeted (livekit-pipeline 〈開場不重複問候〉). The default
     # sentence 「目前為非營業時間。」 does not greet (pinned by a test), so
     # only a greeting notice counts.
-    await _original_opening(engine, after_greeting=notice.greets)
+    await _original_opening(
+        engine, after_greeting=notice.greets, opening_speech_ahead=speech_ahead
+    )
 
 
 async def play_closed_and_hang_up(

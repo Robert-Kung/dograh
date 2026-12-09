@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     FunctionCallResultProperties,
+    InterruptionFrame,
     LLMContextFrame,
     LLMRunFrame,
     TTSSpeakFrame,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 
 import asyncio
 import re
+import time
 from enum import Enum
 
 from loguru import logger
@@ -93,6 +95,15 @@ def strip_leading_greeting(text: str) -> str:
     """
     stripped = _LEADING_GREETING.sub("", text, count=1)
     return stripped if stripped.strip() else text
+
+
+# opening-no-barge-in D5: the opening lock's two deadlines (C4). From the
+# opening's turn to play (the speech ahead of it has stopped) until it must
+# have played, and from arming until the lock goes regardless.
+OPENING_PLAY_LIMIT_SECONDS = 20.0
+OPENING_LOCK_BACKSTOP_SECONDS = 60.0
+
+_LOCK_UNUSED, _LOCK_ARMED, _LOCK_RELEASED = "unused", "armed", "released"
 
 
 class FirstTurn(str, Enum):
@@ -228,6 +239,18 @@ class PipecatEngine:
         # Monotonic count of transfer attempts (press-0, voice tool,
         # safetynet) — see livekit_transfer_flow.note_transfer_attempt.
         self._transfer_attempts: int = 0
+        # opening-no-barge-in: the caller is not heard from the call's start
+        # until the start node's opening has played (arm_opening_lock). Bot
+        # stops are counted from the pipeline's start, as the user aggregator
+        # sees them (should_mute_user); the lock is a one-shot latch.
+        self._bot_stops_seen: int = 0
+        self._opening_lock: str = _LOCK_UNUSED
+        self._opening_lock_base: int = 0
+        self._opening_lock_transfers: int = 0
+        self._opening_lock_armed_at: float = 0.0
+        self._opening_speech_ahead: Optional[int] = None
+        self._opening_turn_at: Optional[float] = None
+        self._opening_clock: Callable[[], float] = time.monotonic
         # Lazily resolved caller E.164 for platform-bound params (None =
         # not yet resolved; "" = resolved to anonymous/unavailable).
         self._caller_e164_cache: Optional[str] = None
@@ -868,6 +891,119 @@ class PipecatEngine:
         """Return the greeting info for the start node, or None if not configured."""
         return self.get_node_greeting(self.workflow.start_node_id)
 
+    def node_has_greeting(self, node_id: str) -> bool:
+        """Whether the node is set up with a greeting, by the same rule as
+        :meth:`get_node_greeting` (a recording needs its id, else the text
+        counts) but without rendering it."""
+        node = self.workflow.nodes.get(node_id)
+        if not node:
+            return False
+        if (node.greeting_type or "text") == "audio" and node.greeting_recording_id:
+            return True
+        return bool(node.greeting)
+
+    # ── opening lock (opening-no-barge-in D1–D6) ───────────────────────────
+
+    def _opening_lock_log(self, what: str) -> None:
+        logger.info(
+            f"opening lock {what}: speech_ahead={self._opening_speech_ahead} "
+            f"base={self._opening_lock_base} stops_seen={self._bot_stops_seen}"
+        )
+
+    def arm_opening_lock(self) -> bool:
+        """Stop hearing the caller until the start node's opening has played.
+
+        Called once at the call's start, before the recording notice is
+        queued, so the stop count and transfer count it notes precede every
+        sentence of the opening sequence. A one-shot latch: arming again, or
+        after the lock went, does nothing. Not armed when a transfer already
+        started (pressed 0 during the ringer) or the call is over — that
+        transfer would never release it. Returns whether it is armed now.
+        """
+        if self._opening_lock != _LOCK_UNUSED:
+            return False
+        reason = None
+        if getattr(self, "_livekit_transfer_in_progress", False) is True:
+            reason = "transfer_in_progress"
+        elif self._transfer_attempts > 0:
+            reason = "transfer_attempted"
+        elif self.is_call_disposed():
+            reason = "call_disposed"
+        if reason is not None:
+            self._opening_lock = _LOCK_RELEASED
+            logger.info(f"opening lock not armed: {reason}")
+            return False
+        self._opening_lock = _LOCK_ARMED
+        self._opening_lock_base = self._bot_stops_seen
+        self._opening_lock_transfers = self._transfer_attempts
+        self._opening_lock_armed_at = self._opening_clock()
+        self._opening_lock_log("armed")
+        return True
+
+    @property
+    def opening_lock_armed(self) -> bool:
+        return self._opening_lock == _LOCK_ARMED
+
+    def set_opening_speech_ahead(self, speech_ahead: int) -> None:
+        """The opening is being queued behind ``speech_ahead`` sentences of
+        system speech (the notice, the closed default sentence): it has
+        played once the bot stopped that many times plus one since arming."""
+        if self._opening_lock != _LOCK_ARMED or self._opening_speech_ahead is not None:
+            return
+        self._opening_speech_ahead = speech_ahead
+        self._opening_lock_log("opening queued")
+        self._advance_opening_lock(self._opening_clock())
+
+    def disarm_opening_lock(self, reason: str) -> None:
+        """Release the lock (for good) if it is armed, logging ``reason``."""
+        if self._opening_lock != _LOCK_ARMED:
+            return
+        self._opening_lock = _LOCK_RELEASED
+        self._opening_lock_log(f"released ({reason})")
+
+    def _speech_ahead_played(self) -> bool:
+        ahead = self._opening_speech_ahead
+        return ahead is not None and (
+            self._bot_stops_seen - self._opening_lock_base >= ahead
+        )
+
+    def _advance_opening_lock(self, now: float) -> None:
+        """Release the lock on the opening having played or a deadline."""
+        if self._speech_ahead_played():
+            stops = self._bot_stops_seen - self._opening_lock_base
+            if stops >= self._opening_speech_ahead + 1:
+                self.disarm_opening_lock("played")
+                return
+            if self._opening_turn_at is None:
+                self._opening_turn_at = now
+        if now - self._opening_lock_armed_at >= OPENING_LOCK_BACKSTOP_SECONDS:
+            self.disarm_opening_lock("backstop")
+        elif (
+            self._opening_turn_at is not None
+            and now - self._opening_turn_at >= OPENING_PLAY_LIMIT_SECONDS
+        ):
+            self.disarm_opening_lock("limit")
+
+    async def _opening_lock_holds(self) -> bool:
+        """Evaluated on every frame through the user aggregator."""
+        if self._opening_lock != _LOCK_ARMED:
+            return False
+        if self._transfer_attempts > self._opening_lock_transfers:
+            # A transfer started (pressed 0, or the safetynet). Stop the
+            # opening too — unless speech ahead of it is still playing (the
+            # notice plays out by its own rules). Sent below the user
+            # aggregator, which drops interruptions while the caller is muted
+            # (MuteUntilFirstBotComplete with no notice, a start node that
+            # does not allow interruption); queued before any transfer
+            # sentence, so that one is not cleared.
+            interrupt = self._speech_ahead_played()
+            self.disarm_opening_lock(f"transfer, interrupt={interrupt}")
+            if interrupt and self.llm is not None:
+                await self.llm.queue_frame(InterruptionFrame())
+            return False
+        self._advance_opening_lock(self._opening_clock())
+        return self._opening_lock == _LOCK_ARMED
+
     async def queue_node_opening(
         self,
         *,
@@ -876,6 +1012,7 @@ class PipecatEngine:
         generate_if_no_greeting: bool = False,
         after_greeting: bool = False,
         wait_before_generation: Optional[Callable[[], Awaitable[FirstTurn]]] = None,
+        opening_speech_ahead: Optional[int] = None,
     ) -> Literal["none", "greeting", "llm"]:
         """Queue the opening behavior for a node.
 
@@ -894,6 +1031,12 @@ class PipecatEngine:
         to queue it there, behind still-queued speech, or not at all. Chosen here and
         not by the caller because the branch depends on the rendered greeting
         and on the recording fetch (opening-greeting-intro D2).
+
+        ``opening_speech_ahead``: the call's opening (opening-no-barge-in D3),
+        queued behind that many sentences of system speech. With the opening
+        lock armed, queueing a greeting tells the lock where it ends; falling
+        to an LLM first turn releases it. Not given elsewhere (text chat, node
+        transitions): the lock is left alone.
 
         Returns:
             "greeting" when a text/audio greeting was queued,
@@ -915,6 +1058,8 @@ class PipecatEngine:
                         recording_pk=int(greeting_value)
                     )
                     if result:
+                        if opening_speech_ahead is not None:
+                            self.set_opening_speech_ahead(opening_speech_ahead)
                         await play_audio(
                             result.audio,
                             sample_rate=self._audio_config.pipeline_sample_rate
@@ -938,6 +1083,8 @@ class PipecatEngine:
                     logger.debug("Playing text greeting via TTS")
                     if after_greeting:
                         greeting_value = strip_leading_greeting(greeting_value)
+                    if opening_speech_ahead is not None:
+                        self.set_opening_speech_ahead(opening_speech_ahead)
                     # append_to_context=True so the assistant aggregator commits
                     # the greeting to the LLM context once TTS finishes; without
                     # it the LLM would re-greet on its first generation.
@@ -945,6 +1092,11 @@ class PipecatEngine:
                         TTSSpeakFrame(greeting_value, append_to_context=True)
                     )
                     return "greeting"
+
+        if opening_speech_ahead is not None:
+            # No greeting after all (none set, the recording failed to fetch,
+            # the text rendered empty): the AI's first sentence is not locked.
+            self.disarm_opening_lock("no_greeting")
 
         if (
             generate_if_no_greeting
@@ -1030,6 +1182,7 @@ class PipecatEngine:
             return
 
         self._call_disposed = True
+        self.disarm_opening_lock("call_end")
 
         # Mute the pipeline
         self._mute_pipeline = True
@@ -1081,6 +1234,7 @@ class PipecatEngine:
         Callback for CallbackUserMuteStrategy to determine if the user should be muted.
 
         This method tracks bot speaking state from frames and mutes the user when:
+        - The start node's opening has not played yet (the opening lock), OR
         - The pipeline is being shut down (_mute_pipeline is True), OR
         - The bot is speaking AND the current node has allow_interrupt=False
 
@@ -1095,6 +1249,12 @@ class PipecatEngine:
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_is_speaking = False
             self._queued_speech_mute_state = "idle"
+            self._bot_stops_seen += 1
+
+        # The opening lock is evaluated ahead of every early return, so its
+        # stop count, press-0 check and deadlines never miss a frame.
+        if await self._opening_lock_holds():
+            return True
 
         # Always mute if pipeline is shutting down
         if self._mute_pipeline:
