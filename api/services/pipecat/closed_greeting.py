@@ -468,12 +468,6 @@ async def _original_opening(engine, *, after_greeting: bool = False) -> None:
     )
 
 
-def _default_greets() -> bool:
-    from api.services.workflow.pipecat_engine import starts_with_greeting
-
-    return starts_with_greeting(DEFAULT_CLOSED_GREETING)
-
-
 async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
     """The default sentence, played out, then the usual opening (E4 row 2).
 
@@ -487,9 +481,7 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
         greeting = engine.get_start_greeting()
         if greeting is not None and greeting[0] == "text":
             await _queue_text(engine, DEFAULT_CLOSED_GREETING)
-            await _original_opening(
-                engine, after_greeting=notice.greets or _default_greets()
-            )
+            await _original_opening(engine, after_greeting=notice.greets)
             return
         await _original_opening(engine, after_greeting=notice.greets)
         return
@@ -524,15 +516,10 @@ async def _default_then_opening(engine, exits, notice: NoticeMark) -> None:
     if played != _Played.PLAYED:
         logger.info(f"closed-hours default sentence {played}; opening follows")
     # The opening drops its leading greeting only when system speech ahead
-    # of it already greeted: the queued notice opens with one, or the default
-    # sentence does and is known to have played (livekit-pipeline
-    # 〈開場不重複問候〉). 「目前為非營業時間。」 does not, so without a
-    # greeting notice the opening keeps its 您好.
-    await _original_opening(
-        engine,
-        after_greeting=notice.greets
-        or (played == _Played.PLAYED and _default_greets()),
-    )
+    # of it already greeted (livekit-pipeline 〈開場不重複問候〉). The default
+    # sentence 「目前為非營業時間。」 does not greet (pinned by a test), so
+    # only a greeting notice counts.
+    await _original_opening(engine, after_greeting=notice.greets)
 
 
 async def play_closed_and_hang_up(

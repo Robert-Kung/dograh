@@ -31,6 +31,7 @@ from api.services.workflow.dto import (
 from api.services.workflow.pipecat_engine import (
     FirstTurn,
     PipecatEngine,
+    starts_with_greeting,
     strip_leading_greeting,
 )
 from api.services.workflow.workflow_graph import WorkflowGraph
@@ -334,26 +335,23 @@ def test_text_chat_passes_neither():
     assert "wait_before_generation" not in source
 
 
-@pytest.mark.parametrize(
-    ("default", "played", "after"),
-    [
-        ("您好，目前為非營業時間。", "played", True),
-        ("您好，目前為非營業時間。", "start_timeout", False),
-        ("您好，目前為非營業時間。", "playback_stalled", False),
-        (cg.DEFAULT_CLOSED_GREETING, "played", False),  # it does not greet
-    ],
-)
-async def test_the_closed_opening_drops_the_greeting_word_only_once_the_default_played(
-    monkeypatch, default, played, after
+def test_the_closed_default_sentence_does_not_greet():
+    """The closed path counts only the notice as a greeting (design D3). If
+    the default sentence ever greets, decide whether it should count."""
+    assert not starts_with_greeting(cg.DEFAULT_CLOSED_GREETING)
+
+
+@pytest.mark.parametrize("played", ["played", "start_timeout", "playback_stalled"])
+@pytest.mark.parametrize("greets", [True, False])
+async def test_the_closed_opening_follows_the_notice_greeting_whatever_the_default_did(
+    monkeypatch, played, greets
 ):
-    """design R3a: on the closed path a default sentence counts only once it
-    has played, and only if it greets."""
+    """design R3a: the default sentence's outcome does not change the call."""
 
     async def speak_and_wait(engine, state, text, notice, **kwargs):
         return played
 
     monkeypatch.setattr(cg, "speak_and_wait", speak_and_wait)
-    monkeypatch.setattr(cg, "DEFAULT_CLOSED_GREETING", default)
     opened = []
 
     async def queue_node_opening(**kwargs):
@@ -367,8 +365,10 @@ async def test_the_closed_opening_drops_the_greeting_word_only_once_the_default_
         _transfer_attempts=0,
     )
 
-    await cg._default_then_opening(engine, _exits(), cg.NoticeMark())
+    await cg._default_then_opening(
+        engine, _exits(), cg.NoticeMark(queued=True, started_mark=3, greets=greets)
+    )
 
     ((kwargs,),) = [opened]
-    assert kwargs["after_greeting"] is after
+    assert kwargs["after_greeting"] is greets
     assert "wait_before_generation" not in kwargs  # it already waited itself

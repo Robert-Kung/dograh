@@ -712,11 +712,18 @@ async def test_the_notice_record_and_event_are_as_before(
     assert run_id == RUN and set(record) == {"played_at", "script_version"}
     assert record["script_version"] == SCRIPT_VERSION
     # The notice went out verbatim (its 您好 kept) and first. The evidence
-    # that it played before the opening is the playback events
-    # (call-recording-compliance 〈告知與開場的銜接可稽核〉): the opening's
-    # first bot-started comes after the notice's bot-stopped. The transcript
-    # is written at queue time, so it only shows the queue order.
+    # that it played before the opening is playback
+    # (call-recording-compliance 〈告知與開場的銜接可稽核〉): the notice plays
+    # out as its own segment before the opening's, and an AI first turn is
+    # asked for only once the notice has stopped. (Bot started/stopped
+    # alternate, so comparing their counts alone proves nothing.) The
+    # transcript is written at queue time, so it only shows the queue order.
     opening = GREETING_AFTER_NOTICE if greeting else REPLY
     assert call.tts.received_texts[:2] == [NOTICE, opening]
-    assert recording.times("bot_started")[1] >= recording.times("bot_stopped")[0]
+    notice_seg, opening_seg = recording.segments_before_end()[:2]
+    assert _played_out(notice_seg, NOTICE_MS)
+    assert _played_out(opening_seg, UTTERANCE_MS)
+    if not greeting:
+        (asked_at,) = recording.times("llm_context")
+        assert asked_at >= recording.times("bot_stopped")[0]
     assert _bot_lines(call)[:2] == [NOTICE, opening]  # queue order only
