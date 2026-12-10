@@ -128,6 +128,10 @@ WINDOWED_EVENTS = {
     # is in neither set: a structured log line only.
     "greeting.closed_unplayed",
     "greeting.closed_synth_failed",
+    # line-missed-call-push D3: a background call-marker write timed out or
+    # failed. A DB outage fails it once per call, so per-call alerts would
+    # storm; the lost markers are what the summary reports.
+    "call_fact.write_failed",
 }
 
 _redis = None
@@ -207,6 +211,8 @@ def _format(event: str, fields: dict) -> str:
         "outcome",
         # host:port of the queue a lookup failed against (hours.override_*)
         "target",
+        # the marker whose write failed (call_fact.write_failed)
+        "fact",
     ):
         value = fields.get(key)
         if value is not None:

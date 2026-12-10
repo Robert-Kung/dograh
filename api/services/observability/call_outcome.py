@@ -11,7 +11,11 @@ successful voice transfer); ``ai_completed`` only applies when nothing else
 was recorded. Never raises — observability must not break call handling.
 """
 
+import asyncio
+
 from loguru import logger
+
+from api.utils.background import spawn
 
 _RANKS = {
     "ai_completed": 0,
@@ -116,3 +120,81 @@ async def record_call_fact(workflow_run_id: int | None, **facts) -> None:
             await db_client.update_workflow_run(workflow_run_id, annotations=facts)
     except Exception as e:
         logger.warning(f"record_call_fact failed for run {workflow_run_id}: {e}")
+
+
+# A marker write that has not finished by then is abandoned (logged, evented):
+# a stuck DB must not leave a background write hanging past the call
+# (line-missed-call-push D3). Read at call time so tests can shorten it.
+CALL_FACT_WRITE_TIMEOUT_S = 10
+
+CALL_FACT_WRITE_FAILED_EVENT = "call_fact.write_failed"
+
+
+async def write_call_fact(workflow_run_id: int, **facts) -> None:
+    """``record_call_fact`` that raises (line-missed-call-push D3).
+
+    Same writes — span attributes and a merged ``annotations`` update — but a
+    failure propagates, so the bounded background writer can tell a lost
+    marker apart from a written one. ``record_call_fact`` keeps its
+    never-raises contract (the safetynet relies on it).
+    """
+    from opentelemetry import trace as otel_trace
+
+    span = otel_trace.get_current_span()
+    if span is not None and span.is_recording():
+        for key, value in facts.items():
+            span.set_attribute(f"dograh.{key}", value)
+
+    from api.db import db_client
+
+    await db_client.update_workflow_run(workflow_run_id, annotations=facts)
+
+
+async def _write_call_fact_bounded(
+    room_name: str, workflow_run_id: int, fact: str
+) -> None:
+    try:
+        await asyncio.wait_for(
+            write_call_fact(workflow_run_id, **{fact: True}),
+            CALL_FACT_WRITE_TIMEOUT_S,
+        )
+        return
+    except TimeoutError:
+        reason, error_type = "timeout", "TimeoutError"
+    except Exception as e:  # noqa: BLE001 - a lost marker never breaks the call
+        reason, error_type = "error", type(e).__name__
+    # Never the exception message: a DB error can carry parameter values.
+    logger.warning(
+        f"call fact write failed: {error_type} reason={reason} fact={fact} "
+        f"workflow_run_id={workflow_run_id}"
+    )
+    try:
+        from api.services.observability import call_events
+
+        call_events.emit(
+            CALL_FACT_WRITE_FAILED_EVENT,
+            room_name=room_name,
+            reason=reason,
+            workflow_run_id=workflow_run_id,
+            fact=fact,
+        )
+    except Exception as e:  # noqa: BLE001 - observability never breaks C4
+        logger.warning(
+            f"{CALL_FACT_WRITE_FAILED_EVENT} emit failed: {type(e).__name__}"
+        )
+
+
+def spawn_call_fact(*, room_name: str, workflow_run_id: int | None, fact: str) -> None:
+    """Write the persistent marker ``fact=True`` in the background.
+
+    Never awaited by the call path, so a stuck DB cannot delay a prompt or a
+    hangup; bounded by ``CALL_FACT_WRITE_TIMEOUT_S``; a timeout or failure is
+    logged and emitted as ``call_fact.write_failed``. A call without a run
+    has nothing to mark. Never raises.
+    """
+    if workflow_run_id is None:
+        return
+    try:
+        spawn(_write_call_fact_bounded(room_name or "", workflow_run_id, fact))
+    except Exception as e:  # noqa: BLE001 - never breaks the call
+        logger.warning(f"call fact spawn failed: {type(e).__name__} fact={fact}")

@@ -292,6 +292,7 @@ async def _announce_unavailable(
     persistent outage can't loop the caller AI ↔ gate forever (C4).
     """
     from api.services.observability.call_events import emit
+    from api.services.observability.call_outcome import spawn_call_fact
     from pipecat.frames.frames import TTSSpeakFrame
     from pipecat.utils.enums import EndTaskReason
     from pipecat.utils.run_context import get_current_run_id
@@ -311,6 +312,13 @@ async def _announce_unavailable(
         workflow_run_id = int(run_id) if run_id is not None else None
     except (TypeError, ValueError):
         workflow_run_id = None
+    # line-missed-call-push D3: the persistent marker the missed-call digest
+    # reads ("轉真人失敗"); background, so it never delays the prompt below.
+    spawn_call_fact(
+        room_name=room_name,
+        workflow_run_id=workflow_run_id,
+        fact="transfer_unavailable",
+    )
     emit(
         "transfer.unavailable",
         room_name=room_name,
@@ -526,8 +534,28 @@ async def execute_cold_transfer(
             )
 
         # After-hours announce branches.
+        from api.services.observability.call_outcome import spawn_call_fact
         from pipecat.frames.frames import TTSSpeakFrame
         from pipecat.utils.enums import EndTaskReason
+        from pipecat.utils.run_context import get_current_run_id
+
+        # line-missed-call-push D3: the gate judged the call closed (both
+        # announce branches, and an alternate queue without a valid
+        # destination falling back to the AI). The marker makes an
+        # ``ai_completed`` call the digest's "打烊來電"; the alternate-queue
+        # fallback above already recorded ``transfer_failed:*``, which outranks
+        # the marker, so that call is listed as "轉真人失敗".
+        # Spawned before the prompt is queued and never awaited.
+        try:
+            run_id = get_current_run_id()
+            workflow_run_id = int(run_id) if run_id is not None else None
+        except (TypeError, ValueError):
+            workflow_run_id = None
+        spawn_call_fact(
+            room_name=room_name,
+            workflow_run_id=workflow_run_id,
+            fact="after_hours_transfer",
+        )
 
         await engine.task.queue_frame(
             TTSSpeakFrame(

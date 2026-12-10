@@ -98,29 +98,49 @@ def period_bounds(
     return start, end
 
 
-def scope_clause(t: str = "") -> str:
-    """Runs that count as an AI-reception call (W4b 設計 B).
+def population_clause(t: str = "") -> str:
+    """The AI-reception population, ended or not (line-missed-call-push D5).
 
-    Ended runs only: completed, written a terminal outcome, or old enough that
-    a killed worker never will. Smoke runs (``initial_context.ccp_smoke``, set
-    by the dispatcher from the smoke dispatch rule's room name only and
-    stripped from every other merge source) are never counted
-    (local-deploy-sip-smoke D2 r2). Always one organization's runs
-    (tenant-isolation): there is no clause without ``:organization_id``.
-    Binds ``:organization_id`` and ``:stale_before``.
+    LIVEKIT inbound runs of one organization. Smoke runs
+    (``initial_context.ccp_smoke``, set by the dispatcher from the smoke
+    dispatch rule's room name only and stripped from every other merge
+    source) are never counted (local-deploy-sip-smoke D2 r2). Always one
+    organization's runs (tenant-isolation): there is no clause without
+    ``:organization_id``. Binds ``:organization_id``.
     """
     return f"""(
         {t}organization_id = :organization_id
         AND {t}mode = 'livekit'
         AND {t}call_type = 'inbound'
         AND COALESCE({t}initial_context->>'ccp_smoke', '') <> 'true'
-        AND (
-            COALESCE({t}is_completed, false)
-            OR starts_with({t}annotations->>'call_outcome', 'transferred:')
-            OR {t}annotations->>'call_outcome' = 'safetynet_terminated'
-            OR {t}created_at < :stale_before
-        )
     )"""
+
+
+def terminal_outcome_clause(t: str = "") -> str:
+    """A terminal outcome is written: transferred, or the safetynet ended it."""
+    return f"""(
+        starts_with({t}annotations->>'call_outcome', 'transferred:')
+        OR {t}annotations->>'call_outcome' = 'safetynet_terminated'
+    )"""
+
+
+def ended_clause(t: str = "") -> str:
+    """Ended runs: completed, a terminal outcome, or old enough that a killed
+    worker never will write one. Binds ``:stale_before``."""
+    return f"""(
+        COALESCE({t}is_completed, false)
+        OR {terminal_outcome_clause(t)}
+        OR {t}created_at < :stale_before
+    )"""
+
+
+def scope_clause(t: str = "") -> str:
+    """Runs that count as an AI-reception call (W4b 設計 B).
+
+    The population (:func:`population_clause`) that has ended
+    (:func:`ended_clause`). Binds ``:organization_id`` and ``:stale_before``.
+    """
+    return f"({population_clause(t)} AND {ended_clause(t)})"
 
 
 def scope_params(organization_id: int, now: datetime | None = None) -> dict:

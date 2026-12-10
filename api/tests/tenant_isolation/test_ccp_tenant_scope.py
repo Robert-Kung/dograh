@@ -201,3 +201,120 @@ async def test_caller_coverage_counts_own_organization_only(
         r = await client.post(f"{CR}/query", json=BODY, headers=_cr(a.id))
     assert r.status_code == 200
     assert r.json()["caller_coverage_from"] == "2021-03-10"
+
+
+# --- line-missed-call-push 2.9: the missed-calls endpoint ------------------
+
+MC = "/api/v1/internal/missed-calls"
+MC_BODY = {
+    "since": "2021-03-01T00:00:00Z",
+    "until": "2021-03-08T00:00:00Z",
+    "codes": [],
+    "carry_run_ids": [],
+    "limit": 20,
+}
+MC_AT = datetime(2021, 3, 3, 2, tzinfo=UTC)
+
+
+async def _missed_run(async_session, tenant, *, created_at=MC_AT, outcome, done=True):
+    from api.db.models import WorkflowRunModel
+
+    run = WorkflowRunModel(
+        name=f"missed {tenant.tag}",
+        workflow_id=tenant.workflow.id,
+        organization_id=tenant.org.id,
+        mode="livekit",
+        call_type="inbound",
+        is_completed=done,
+        created_at=created_at,
+        annotations={"call_outcome": outcome} if outcome else {},
+        initial_context={},
+    )
+    async_session.add(run)
+    await async_session.flush()
+    return run.id
+
+
+@pytest.mark.scenario("missed-call-digest:他組織的通話不入彙總")
+async def test_missed_calls_only_count_own_organization(
+    test_client_factory, two_tenants, async_session
+):
+    a, b = two_tenants.a, two_tenants.b
+    own = await _missed_run(async_session, a, outcome="transfer_failed:no_agent")
+    for _ in range(2):
+        await _missed_run(async_session, b, outcome="transfer_failed:no_agent")
+    async with test_client_factory(a.user) as client:
+        r = await client.post(MC, json=MC_BODY, headers=_cr(a.org.id))
+    assert r.status_code == 200
+    assert r.json()["counts"]["transfer_failed"] == 1
+    assert [i["run_id"] for i in r.json()["items"]] == [own]
+
+
+@pytest.mark.scenario("missed-call-digest:他組織的未結算 run id")
+async def test_missed_calls_ignore_other_organizations_carry_ids(
+    test_client_factory, two_tenants, async_session
+):
+    a, b = two_tenants.a, two_tenants.b
+    now = datetime.now(UTC)
+    b_unsettled = await _missed_run(
+        async_session, b, created_at=now, outcome=None, done=False
+    )
+    b_settled = await _missed_run(async_session, b, outcome="transfer_failed:no_agent")
+    body = {**MC_BODY, "carry_run_ids": [b_unsettled, b_settled]}
+    async with test_client_factory(a.user) as client:
+        r = await client.post(MC, json=body, headers=_cr(a.org.id))
+    assert r.status_code == 200
+    assert r.json() == {
+        "counts": {
+            "transfer_failed": 0,
+            "system_error": 0,
+            "after_hours": 0,
+            "ai_unresolved": 0,
+        },
+        "items": [],
+        "unsettled_run_ids": [],
+    }
+
+
+@pytest.mark.scenario("missed-call-digest:漏接端點缺組織編號")
+@pytest.mark.parametrize("raw", [None, "", "0", "abc", "2147483648"])
+async def test_missed_calls_without_organization_is_400(
+    test_client_factory, two_tenants, monkeypatch, raw
+):
+    from api.services.ccp import missed_calls as mc
+
+    queried = []
+
+    async def spy(*args, **kwargs):
+        queried.append(True)
+
+    monkeypatch.setattr(mc, "query_missed_calls", spy)
+    headers = {"X-Dograh-Call-Records-Secret": CR_SECRET}
+    if raw is not None:
+        headers[ORG_HEADER] = raw
+    async with test_client_factory(two_tenants.a.user) as client:
+        r = await client.post(MC, json=MC_BODY, headers=headers)
+    assert (r.status_code, r.json()) == (400, {"detail": "organization_required"})
+    assert queried == []
+
+
+@pytest.mark.scenario("missed-call-digest:漏接端點非租戶組織")
+async def test_missed_calls_non_tenant_organization_is_403(
+    test_client_factory, db_session, two_tenants, monkeypatch
+):
+    from api.services.ccp import missed_calls as mc
+
+    queried = []
+
+    async def spy(*args, **kwargs):
+        queried.append(True)
+
+    monkeypatch.setattr(mc, "query_missed_calls", spy)
+    ua = two_tenants.a.user
+    org, _ = await db_session.get_or_create_organization_by_provider_id(
+        "missed_org_not_tenant", ua.id
+    )
+    async with test_client_factory(ua) as client:
+        r = await client.post(MC, json=MC_BODY, headers=_cr(org.id))
+    assert (r.status_code, r.json()) == (403, {"detail": "tenant_unknown"})
+    assert queried == []

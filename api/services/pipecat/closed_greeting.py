@@ -629,9 +629,17 @@ async def play_closed_and_hang_up(
             await _queue_text(engine, text)
         return
 
+    from api.services.observability.call_outcome import spawn_call_fact
     from api.services.pipecat.livekit_idle_farewell import end_call_bounded
     from pipecat.utils.enums import EndTaskReason
 
+    # line-missed-call-push D3: played, now hanging up -- the digest's
+    # "打烊來電". Background and never awaited: the hangup is not delayed.
+    spawn_call_fact(
+        room_name=watchdog.room_name,
+        workflow_run_id=watchdog.workflow_run_id,
+        fact="after_hours_hangup",
+    )
     await end_call_bounded(
         engine,
         EndTaskReason.END_CALL_TOOL_REASON.value,
