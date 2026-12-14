@@ -56,13 +56,17 @@ def is_invalid(name: str, raw: str | None) -> bool:
     return bool((raw or "").strip()) and normalize_and_validate(name, raw) is None
 
 
-@functools.cache
 def deployment_opening_vars() -> dict[str, str]:
-    """部署層供給的開場值（行程內只算一次）。
+    """部署層供給的開場值（每個行程只算一次；回傳複本，呼叫端改動不會污染快取）。
 
-    不合格的值視同未供給，並在第一次計算時記一行 error（只含變數名、不含值）；
-    MUST NOT 擋開機——開場值有範本預設值、不是控制項。
+    不合格的值視同未供給，並在該行程第一次計算時記一行 error（只含變數名、不含值；
+    多個 uvicorn worker 與背景行程各記一次）；MUST NOT 擋開機——開場值有範本預設值、不是控制項。
     """
+    return dict(_deployment_opening_vars())
+
+
+@functools.cache
+def _deployment_opening_vars() -> dict[str, str]:
     supplied: dict[str, str] = {}
     for key, env_name in OPENING_ENV_KEYS:
         raw = os.environ.get(env_name)
@@ -90,7 +94,7 @@ def apply_opening_layer(context: dict, organization_id: int | None) -> dict:
     first = first_tenant_organization_id()
     if first is None or organization_id != first:
         return context
-    supplied = deployment_opening_vars()
+    supplied = _deployment_opening_vars()
     merged = dict(context)
     for key, _env_name in OPENING_ENV_KEYS:
         if key in supplied:

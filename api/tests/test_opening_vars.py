@@ -38,9 +38,9 @@ def _env(monkeypatch):
     monkeypatch.setenv("CCP_FIRST_TENANT_ORGANIZATION_ID", str(FIRST))
     monkeypatch.delenv("CCP_OPENING_COMPANY_NAME", raising=False)
     monkeypatch.delenv("CCP_OPENING_FAQ_TOPICS", raising=False)
-    ov.deployment_opening_vars.cache_clear()
+    ov._deployment_opening_vars.cache_clear()
     yield
-    ov.deployment_opening_vars.cache_clear()
+    ov._deployment_opening_vars.cache_clear()
 
 
 def _supply(monkeypatch, company=None, topics=None):
@@ -48,7 +48,7 @@ def _supply(monkeypatch, company=None, topics=None):
         monkeypatch.setenv("CCP_OPENING_COMPANY_NAME", company)
     if topics is not None:
         monkeypatch.setenv("CCP_OPENING_FAQ_TOPICS", topics)
-    ov.deployment_opening_vars.cache_clear()
+    ov._deployment_opening_vars.cache_clear()
 
 
 def _engine(call_context_vars, organization_id=FIRST) -> PipecatEngine:
@@ -261,7 +261,11 @@ def test_every_production_engine_construction_passes_organization_id():
             continue
         for call in _calls(path, "PipecatEngine"):
             sites.append(str(rel))
-            assert "organization_id" in {k.arg for k in call.keywords}, rel
+            value = {k.arg: k.value for k in call.keywords}.get("organization_id")
+            # 值必須是 workflow_run.organization_id（不得是 None 或其他來源）
+            assert (
+                ast.unparse(value) == "workflow_run.organization_id" if value else False
+            ), rel
     assert sorted(sites) == [
         "services/pipecat/run_pipeline.py",
         "services/workflow/text_chat_runner.py",
@@ -280,3 +284,9 @@ def test_lifespan_validates_opening_vars_at_boot():
         for c in ast.walk(lifespan)
         if isinstance(c, ast.Call)
     )
+
+
+def test_returned_dict_is_a_copy(monkeypatch):
+    _supply(monkeypatch, company="環寶科技")
+    ov.deployment_opening_vars()["ccp_company_name"] = "被改"
+    assert ov.deployment_opening_vars() == {"ccp_company_name": "環寶科技"}
