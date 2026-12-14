@@ -121,6 +121,14 @@ async def lifespan(app: FastAPI):
 
         validate_transfer_config()
 
+        # opening-customer-vars: validate the opening deployment values once at
+        # boot. Never blocks boot — an invalid value is treated as unset (the
+        # template default is spoken) and logged once; the deployment preflight
+        # is where it fails loudly.
+        from api.services.ccp.opening_vars import deployment_opening_vars
+
+        deployment_opening_vars()
+
         # S-L7-OBS: say once whether call alerting is active.
         from api.services.observability.alerts import log_alert_startup_status
 

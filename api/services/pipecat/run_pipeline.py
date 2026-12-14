@@ -876,6 +876,7 @@ async def _run_pipeline_impl(
         context_compaction_enabled=context_compaction_enabled,
         workflow_run_mode=workflow_run.mode,
         room_name=(workflow_run.initial_context or {}).get("room_name"),
+        organization_id=workflow_run.organization_id,
     )
 
     # Create pipeline components

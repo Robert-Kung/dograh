@@ -29,6 +29,7 @@ from pipecat.utils.enums import EndTaskReason
 
 from api.db import db_client
 from api.enums import ToolCategory, WorkflowRunMode
+from api.services.ccp.opening_vars import apply_opening_layer
 from api.services.pipecat.audio_playback import play_audio
 from api.services.pipecat.empty_llm_turn_fallback import (
     PHASE_CONVERSATION,
@@ -146,6 +147,7 @@ class PipecatEngine:
         context_compaction_enabled: bool = False,
         workflow_run_mode: Optional[str] = None,
         room_name: Optional[str] = None,
+        organization_id: Optional[int] = None,
     ):
         self.task = task
         self.llm = llm
@@ -187,8 +189,10 @@ class PipecatEngine:
         # Custom tool manager (initialized in initialize())
         self._custom_tool_manager: Optional[CustomToolManager] = None
 
-        # Cached organization ID (resolved lazily from workflow run)
-        self._organization_id: Optional[int] = None
+        # Organization ID: passed by the production construction sites (the
+        # opening deployment layer needs it synchronously in _format_prompt);
+        # otherwise resolved lazily from the workflow run.
+        self._organization_id: Optional[int] = organization_id
 
         # Open MCP tool sessions for this call, keyed by tool_uuid
         self._mcp_sessions: Dict[str, McpToolSession] = {}
@@ -451,9 +455,18 @@ class PipecatEngine:
             )
 
     def _format_prompt(self, prompt: str) -> str:
-        """Delegate prompt formatting to the shared workflow.utils implementation."""
+        """Delegate prompt formatting to the shared workflow.utils implementation.
 
-        return render_template(prompt, self._call_context_vars)
+        The opening deployment layer (opening-customer-vars) is applied here, at
+        the single point every greeting / node prompt / extraction prompt is
+        rendered through, so client-supplied ``call_context_vars`` or a
+        pre-call fetch response can never change the spoken company name.
+        """
+
+        return render_template(
+            prompt,
+            apply_opening_layer(self._call_context_vars, self._organization_id),
+        )
 
     async def _create_transition_func(
         self,
