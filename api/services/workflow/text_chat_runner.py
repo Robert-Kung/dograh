@@ -565,6 +565,7 @@ async def execute_text_chat_pending_turn(
         embeddings_base_url=embeddings_base_url,
         has_recordings=has_recordings,
         context_compaction_enabled=context_compaction_enabled,
+        organization_id=workflow_run.organization_id,
     )
     engine._gathered_context = dict(base_checkpoint["gathered_context"])
 
