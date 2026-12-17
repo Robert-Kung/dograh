@@ -59,3 +59,33 @@ requires_sip_uri = pytest.mark.skipif(
         "repo's dograh-test sidecar. See W2a / residual R-J."
     ),
 )
+
+
+#: The shared deploy-time validator (g2-single-source-console D6), bind-mounted
+#: next to ``sip_uri.py`` together with the delivered enabled-set canon.
+DEFAULT_CCP_VALIDATOR = Path("/opt/platform/feature_scope_check.py")
+DEFAULT_DELIVERED_CANON = Path("/opt/platform/feature-scope.json")
+
+
+def validator_env() -> dict[str, str]:
+    """Env pointing ``api.services.ccp.admission`` at the real validator and canon."""
+    return {
+        "PLATFORM_FEATURE_SCOPE_CHECK": os.environ.get("PLATFORM_FEATURE_SCOPE_CHECK")
+        or str(DEFAULT_CCP_VALIDATOR),
+        "PLATFORM_SIP_URI": str(sip_uri_path()),
+        "PLATFORM_FEATURE_SCOPE": str(DEFAULT_DELIVERED_CANON),
+    }
+
+
+requires_ccp_validator = pytest.mark.skipif(
+    not (
+        Path(validator_env()["PLATFORM_FEATURE_SCOPE_CHECK"]).is_file()
+        and sip_uri_available()
+        and DEFAULT_DELIVERED_CANON.is_file()
+    ),
+    reason=(
+        "shared validator not present. deploy/bin/feature_scope_check.py, "
+        "sip_uri.py and deploy/feature-scope.json live in the platform repo and "
+        "are bind-mounted at /opt/platform/; run from the platform sidecar."
+    ),
+)
