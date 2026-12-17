@@ -385,3 +385,77 @@ async def test_export_needs_the_secret(first, secret, code):
     async with _client() as c:
         response = await c.get(f"{BASE}/{wf}/export", headers=_h(org.id, secret))
     assert response.status_code == code
+
+
+# ── 2.7 /released ──────────────────────────────────────────────────────────
+
+
+async def test_released_returns_graph_snapshots_and_last_event_only(first, world):
+    org, wf, _, _ = first
+    await _set_configurations(world, wf)
+    await world.draft(
+        wf, reception(org.tools["transfer"], org.tools["kb"], prompt="v2")
+    )
+    published = await ver.publish_draft(wf, org.id, ver.SERVICE_ACTOR, _ok)
+    async with _client() as c:
+        response = await c.get(f"{BASE}/{wf}/released", headers=_h(org.id))
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {
+        "definition_id",
+        "version_number",
+        "workflow_json",
+        "tool_snapshots",
+        "last_event",
+    }
+    assert body["definition_id"] == published.id
+    assert body["workflow_json"]["nodes"][0]["data"]["prompt"] == "v2"
+    assert [(s["tool_uuid"], s["origin"]) for s in body["tool_snapshots"]] == [
+        (org.tools["transfer"], "publish")
+    ]
+    assert body["last_event"]["action"] == "publish"
+    assert body["last_event"]["actor_channel"] == "deploy"
+    for leaked in (*SECRETS, "workflow_configurations", "template_context_variables"):
+        assert leaked not in response.text
+
+
+async def test_released_is_read_only(first, world):
+    org, wf, _, _ = first
+    async with _client() as c:
+        response = await c.get(f"{BASE}/{wf}/released", headers=_h(org.id))
+    assert response.status_code == 200
+    assert response.json()["last_event"] is None
+    assert not await world.rows(
+        "SELECT 1 FROM ccp_version_events WHERE workflow_id = :w", w=wf
+    )
+
+
+async def test_released_without_a_released_version_is_404(first, world):
+    org, wf, _, _ = first
+    async with world.maker() as s:
+        await s.execute(
+            text("UPDATE workflows SET released_definition_id = NULL WHERE id = :w"),
+            {"w": wf},
+        )
+        await s.commit()
+    async with _client() as c:
+        response = await c.get(f"{BASE}/{wf}/released", headers=_h(org.id))
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("route", ["released", "export"])
+async def test_read_routes_with_first_tenant_unset_are_503(first, monkeypatch, route):
+    org, wf, _, _ = first
+    monkeypatch.delenv("CCP_FIRST_TENANT_ORGANIZATION_ID")
+    async with _client() as c:
+        response = await c.get(f"{BASE}/{wf}/{route}", headers=_h(org.id))
+    assert response.status_code == 503
+
+
+@pytest.mark.parametrize("secret", [None, "wrong"], ids=["missing", "wrong"])
+async def test_released_needs_the_secret(first, secret):
+    org, wf, _, _ = first
+    async with _client() as c:
+        response = await c.get(f"{BASE}/{wf}/released", headers=_h(org.id, secret))
+    assert response.status_code == 403

@@ -815,3 +815,223 @@ async def export_version(
             source_sha256=document["sha256"],
         )
     return document
+
+
+# ── reads: /released (D9) and version-meta (D10) ────────────────────────────
+
+
+async def _workflow_row(session, workflow_id: int, organization_id: int):
+    """The workflow, organization-filtered, without a lock (read-only paths)."""
+    row = (
+        await session.execute(
+            text(
+                "SELECT id, name, released_definition_id FROM workflows "
+                "WHERE id = :w AND organization_id = :o"
+            ),
+            {"w": workflow_id, "o": organization_id},
+        )
+    ).one_or_none()
+    if row is None:
+        raise NotFound("工作流不存在")
+    return row
+
+
+async def released(workflow_id: int, organization_id: int) -> dict:
+    """What the drift check reads (design D9〈讀取〉, r3 S10): the released
+    ``workflow_json``, its tool snapshots and the latest version event — never
+    ``workflow_configurations`` or ``template_context_variables``."""
+    async with db_client.async_session() as session:
+        workflow = await _workflow_row(session, workflow_id, organization_id)
+        definition = await _released(session, workflow)
+        snapshots = (
+            await session.execute(
+                text(
+                    "SELECT tool_uuid, config, origin, created_at "
+                    "FROM ccp_version_tool_snapshots WHERE definition_id = :d "
+                    "ORDER BY created_at, id"
+                ),
+                {"d": definition.id},
+            )
+        ).all()
+        event = (
+            await session.execute(
+                text(
+                    "SELECT action, actor, actor_channel, from_definition_id,"
+                    " to_definition_id, created_at FROM ccp_version_events "
+                    "WHERE workflow_id = :w ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                {"w": workflow_id},
+            )
+        ).one_or_none()
+    return {
+        "definition_id": definition.id,
+        "version_number": definition.version_number,
+        "workflow_json": _json(definition.workflow_json),
+        "tool_snapshots": [
+            {
+                "tool_uuid": s.tool_uuid,
+                "config": _json(s.config),
+                "origin": s.origin,
+                "created_at": s.created_at,
+            }
+            for s in snapshots
+        ],
+        "last_event": None
+        if event is None
+        else {
+            "action": event.action,
+            "actor": event.actor,
+            "actor_channel": event.actor_channel,
+            "from_definition_id": event.from_definition_id,
+            "to_definition_id": event.to_definition_id,
+            "created_at": event.created_at,
+        },
+    }
+
+
+SNAPSHOT_NONE = "none"
+
+
+@dataclass(frozen=True)
+class VersionMetaRow:
+    definition_id: int
+    version_number: int
+    status: str
+    snapshot_origin: str
+    snapshot_tool_uuid: str | None
+    #: Speech-layer field names where the snapshot differs from the managed
+    #: transfer tool's live value; None when not comparable (no snapshot, or
+    #: the snapshot's tool is not the organization's single active one).
+    differing_fields: list[str] | None
+
+
+@dataclass(frozen=True)
+class VersionMeta:
+    draft_id: int | None
+    transfer_tool_uuid: str | None
+    #: Active workflows of the organization referencing the managed transfer
+    #: tool (released version or the live columns); None without one tool.
+    transfer_tool_workflow_count: int | None
+    versions: list[VersionMetaRow]
+
+
+async def _referencing_workflow_count(
+    session, organization_id: int, tool_uuid: str
+) -> int:
+    # Released version and the workflows table's live column (the call path
+    # reads the latter, r2 G3); ``tool_uuids`` at any depth.
+    path = "$.**.tool_uuids[*] ? (@ == $u)"
+    return (
+        await session.execute(
+            text(
+                "SELECT count(*) FROM workflows AS w "
+                "LEFT JOIN workflow_definitions AS d "
+                "ON d.id = w.released_definition_id "
+                "WHERE w.organization_id = :o AND w.status = 'active' AND ("
+                " jsonb_path_exists(COALESCE(d.workflow_json::jsonb, '{}'),"
+                "  CAST(:p AS jsonpath), jsonb_build_object('u', CAST(:u AS text)))"
+                " OR jsonb_path_exists(COALESCE(w.workflow_definition::jsonb, '{}'),"
+                "  CAST(:p AS jsonpath), jsonb_build_object('u', CAST(:u AS text))))"
+            ),
+            {"o": organization_id, "u": tool_uuid, "p": path},
+        )
+    ).scalar_one()
+
+
+async def version_meta(
+    workflow_id: int,
+    organization_id: int,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+) -> VersionMeta:
+    """Per-version snapshot metadata for the editor's version panel (D10).
+
+    Rows and paging match upstream ``GET /workflow/{id}/versions`` (same order,
+    ``limit``/``offset`` in SQL, rows without a version number dropped), so the
+    panel can join the two pages by definition id. Field names only, no values.
+    """
+    async with db_client.async_session() as session:
+        await _workflow_row(session, workflow_id, organization_id)
+        sql = (
+            "SELECT id, version_number, status FROM workflow_definitions "
+            "WHERE workflow_id = :w AND status IN ('published', 'draft', 'archived') "
+            "ORDER BY version_number DESC"
+        )
+        params: dict[str, Any] = {"w": workflow_id}
+        if offset:
+            sql += " OFFSET :off"
+            params["off"] = offset
+        if limit is not None:
+            sql += " LIMIT :lim"
+            params["lim"] = limit
+        rows = [
+            r
+            for r in (await session.execute(text(sql), params)).all()
+            if r.version_number is not None
+        ]
+        ids = [r.id for r in rows]
+        snapshots = {
+            s.definition_id: s
+            for s in (
+                await session.execute(
+                    text(
+                        "SELECT DISTINCT ON (definition_id) definition_id, tool_uuid,"
+                        " config, origin FROM ccp_version_tool_snapshots "
+                        "WHERE definition_id = ANY(:ids) "
+                        "ORDER BY definition_id, created_at DESC, id DESC"
+                    ),
+                    {"ids": ids},
+                )
+            ).all()
+        }
+        draft = (
+            await session.execute(
+                text(
+                    "SELECT id FROM workflow_definitions "
+                    "WHERE workflow_id = :w AND status = 'draft'"
+                ),
+                {"w": workflow_id},
+            )
+        ).scalar_one_or_none()
+        tools = (
+            await session.execute(
+                text(
+                    "SELECT tool_uuid, definition FROM tools WHERE organization_id = :o"
+                    " AND category = 'transfer_call' AND status = 'active'"
+                ),
+                {"o": organization_id},
+            )
+        ).all()
+        managed = tools[0] if len(tools) == 1 else None
+        count = (
+            await _referencing_workflow_count(
+                session, organization_id, managed.tool_uuid
+            )
+            if managed is not None
+            else None
+        )
+    live = _tool_config(managed) if managed is not None else None
+    versions = []
+    for r in rows:
+        snap = snapshots.get(r.id)
+        comparable = snap is not None and managed is not None
+        comparable = comparable and snap.tool_uuid == managed.tool_uuid
+        versions.append(
+            VersionMetaRow(
+                definition_id=r.id,
+                version_number=r.version_number,
+                status=r.status,
+                snapshot_origin=snap.origin if snap is not None else SNAPSHOT_NONE,
+                snapshot_tool_uuid=snap.tool_uuid if snap is not None else None,
+                differing_fields=changed_fields(_json(snap.config), live)
+                if comparable
+                else None,
+            )
+        )
+    return VersionMeta(
+        draft_id=draft,
+        transfer_tool_uuid=managed.tool_uuid if managed is not None else None,
+        transfer_tool_workflow_count=count,
+        versions=versions,
+    )

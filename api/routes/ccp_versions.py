@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import os
 import secrets
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
+from pydantic import BaseModel
 
+from api.db.models import UserModel
+from api.services.auth.depends import get_user
 from api.services.ccp import admission as adm
 from api.services.ccp import tenant_header as th
 from api.services.ccp import tenants
@@ -27,6 +30,7 @@ VERSIONS_SECRET_HEADER = "X-Dograh-Ccp-Versions-Secret"
 VERSIONS_SECRET_ENV = "CCP_VERSIONS_SECRET"
 
 internal_router = APIRouter(prefix="/internal/ccp-versions", tags=["internal"])
+router = APIRouter(prefix="/ccp/workflows", tags=["ccp"])
 
 
 def _require_secret(
@@ -105,7 +109,7 @@ async def backfill_snapshot(workflow_id: int, organization_id: FirstTenant):
 async def export_version(
     workflow_id: int,
     organization_id: FirstTenant,
-    definition_id: int | None = Query(None),
+    definition_id: Annotated[int | None, Query()] = None,
     x_ccp_actor: Annotated[str | None, Header(alias=ver.ACTOR_HEADER)] = None,
 ):
     try:
@@ -119,3 +123,57 @@ async def export_version(
         raise _http(exc) from None
     except adm.ValidatorUnavailable:
         raise _unavailable() from None
+
+
+@internal_router.get("/workflows/{workflow_id}/released")
+async def released_version(workflow_id: int, organization_id: FirstTenant):
+    """Released ``workflow_json`` + tool snapshots + latest event (D9); 404
+    when the workflow has no released version (drift invariant 5)."""
+    try:
+        return await ver.released(workflow_id, organization_id)
+    except ver.VersionError as exc:
+        raise _http(exc) from None
+
+
+# ── editor routes (behind the gateway; organization = the caller's) ─────────
+
+
+class VersionMetaItem(BaseModel):
+    definition_id: int
+    version_number: int
+    status: str
+    snapshot_origin: Literal["publish", "rollback", "backfill", "none"]
+    snapshot_tool_uuid: str | None
+    differing_fields: list[str] | None
+
+
+class VersionMetaResponse(BaseModel):
+    draft_id: int | None
+    transfer_tool_uuid: str | None
+    transfer_tool_workflow_count: int | None
+    versions: list[VersionMetaItem]
+
+
+@router.get("/{workflow_id}/version-meta")
+async def get_version_meta(
+    workflow_id: int,
+    user: Annotated[UserModel, Depends(get_user)],
+    limit: Annotated[int | None, Query(ge=1, le=100)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> VersionMetaResponse:
+    """Snapshot metadata per version, paged like ``/workflow/{id}/versions``
+    (D10): snapshot origin, the current draft, the speech-layer field names
+    where a snapshot differs from the live transfer tool, and how many
+    workflows share that tool. Names only, never values."""
+    try:
+        meta = await ver.version_meta(
+            workflow_id, user.selected_organization_id, limit=limit, offset=offset
+        )
+    except ver.VersionError as exc:
+        raise _http(exc) from None
+    return VersionMetaResponse(
+        draft_id=meta.draft_id,
+        transfer_tool_uuid=meta.transfer_tool_uuid,
+        transfer_tool_workflow_count=meta.transfer_tool_workflow_count,
+        versions=[VersionMetaItem(**vars(row)) for row in meta.versions],
+    )

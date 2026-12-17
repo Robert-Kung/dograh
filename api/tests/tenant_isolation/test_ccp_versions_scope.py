@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from api.db import db_client
 from api.services.ccp import admission as adm
-from api.tests.support.ccp_versions_world import World
+from api.tests.support.ccp_versions_world import World, client_for
 from api.tests.support.platform_artifacts import requires_ccp_validator, validator_env
 
 pytestmark = requires_ccp_validator
@@ -115,3 +115,24 @@ async def test_export_of_another_organizations_workflow_is_not_found(pair):
     assert foreign_definition.status_code == 404
     assert second.tools["transfer"] not in foreign_definition.text
     await _untouched(world, second_wf)
+
+
+async def test_released_of_another_organizations_workflow_is_not_found(pair):
+    _world, first, _first_wf, second, second_wf = pair
+    async with _client() as c:
+        as_second = await c.get(
+            f"{INTERNAL}/{second_wf}/released", headers=_internal(second.id)
+        )
+        foreign = await c.get(
+            f"{INTERNAL}/{second_wf}/released", headers=_internal(first.id)
+        )
+    assert (as_second.status_code, foreign.status_code) == (404, 404)
+    assert second.tools["transfer"] not in foreign.text
+
+
+async def test_version_meta_of_another_organizations_workflow_is_not_found(pair):
+    _world, first, _first_wf, second, second_wf = pair
+    async with client_for(first.user_id, first.id) as c:
+        response = await c.get(f"/api/v1/ccp/workflows/{second_wf}/version-meta")
+    assert response.status_code == 404
+    assert second.tools["transfer"] not in response.text
