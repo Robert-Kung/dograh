@@ -207,7 +207,7 @@ async def _validate_workflow_definition(
     return errors
 
 
-async def _publish_validation(definition: Optional[dict], workflow_id: int):
+async def _publish_validation(definition: dict | None, workflow_id: int):
     return await _validate_workflow_definition(
         definition, exclude_workflow_id=workflow_id, publishing=True
     )

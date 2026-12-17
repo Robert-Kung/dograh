@@ -239,12 +239,18 @@ class World:
         orgs = list(self.org_ids)
         async with self.maker() as s:
             for sql in (
-                "DELETE FROM workflow_runs WHERE workflow_id IN"
-                " (SELECT id FROM workflows WHERE organization_id = ANY(:o))",
-                "UPDATE workflows SET released_definition_id = NULL"
-                " WHERE organization_id = ANY(:o)",
-                "DELETE FROM workflow_definitions WHERE workflow_id IN"
-                " (SELECT id FROM workflows WHERE organization_id = ANY(:o))",
+                (
+                    "DELETE FROM workflow_runs WHERE workflow_id IN"
+                    " (SELECT id FROM workflows WHERE organization_id = ANY(:o))"
+                ),
+                (
+                    "UPDATE workflows SET released_definition_id = NULL"
+                    " WHERE organization_id = ANY(:o)"
+                ),
+                (
+                    "DELETE FROM workflow_definitions WHERE workflow_id IN"
+                    " (SELECT id FROM workflows WHERE organization_id = ANY(:o))"
+                ),
                 "DELETE FROM workflow_recordings WHERE organization_id = ANY(:o)",
                 "DELETE FROM workflows WHERE organization_id = ANY(:o)",
                 "DELETE FROM tools WHERE organization_id = ANY(:o)",
