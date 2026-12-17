@@ -138,6 +138,18 @@ class World:
             org.tools["kb"] = await self.tool(org, "mcp", KB_FIXED_CONFIG, name="kb")
         return org
 
+    async def tenant(self, org: Org, *, status: str = "active") -> None:
+        """Make the organization a CCP tenant (internal routes check it)."""
+        async with self.maker() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO ccp_tenants (organization_id, display_name, status)"
+                    " VALUES (:o, :n, :s)"
+                ),
+                {"o": org.id, "n": f"t{org.id}", "s": status},
+            )
+            await s.commit()
+
     async def tool(
         self,
         org: Org,
@@ -236,6 +248,7 @@ class World:
                 "DELETE FROM workflow_recordings WHERE organization_id = ANY(:o)",
                 "DELETE FROM workflows WHERE organization_id = ANY(:o)",
                 "DELETE FROM tools WHERE organization_id = ANY(:o)",
+                "DELETE FROM ccp_tenants WHERE organization_id = ANY(:o)",
             ):
                 await s.execute(text(sql), {"o": orgs})
             await s.execute(

@@ -570,3 +570,73 @@ async def publish_draft(
         snapshot_tool_uuid=snapshot_tool,
         overwritten_tool_fields=overwritten,
     )
+
+
+# ── D2 backfill ─────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class BackfillResult:
+    #: False when the released version already has a snapshot (nothing to do).
+    needed: bool
+    definition_id: int
+    tool_uuid: str | None = None
+    reason: str | None = None
+
+
+async def _released(session, workflow) -> Any:
+    row = await _definition(session, workflow.released_definition_id, workflow.id)
+    if row is None or row.status != "published":
+        raise NotFound("沒有已發布版")
+    return row
+
+
+def _referenced_uuids(workflow_json: Any) -> list[str]:
+    """Every tool the graph references (``tool_uuids`` at any depth)."""
+    try:
+        return adm.tool_refs(_json(workflow_json))
+    except adm.AdmissionRejected:
+        return []
+
+
+async def backfill(workflow_id: int, organization_id: int) -> BackfillResult:
+    """Snapshot the released version from the tool's current value when it has
+    none (versions published before this feature; design D2〈回填〉)."""
+    async with _Transaction() as session:
+        workflow = await _lock_workflow(session, workflow_id, organization_id)
+        released = await _released(session, workflow)
+        existing = (
+            await session.execute(
+                text(
+                    "SELECT 1 FROM ccp_version_tool_snapshots WHERE definition_id = :d"
+                ),
+                {"d": released.id},
+            )
+        ).first()
+        if existing is not None:
+            return BackfillResult(needed=False, definition_id=released.id)
+        refs = _referenced_uuids(released.workflow_json)
+        try:
+            tool_uuid = await _snapshot_referenced_tool(
+                session,
+                organization_id,
+                released.id,
+                dict.fromkeys(refs, "transfer_call"),
+                "backfill",
+            )
+        except adm.AdmissionRejected as exc:
+            raise Invalid("轉接工具現值不過驗證，無法補建快照", exc.problems) from None
+        if tool_uuid is None:
+            return BackfillResult(
+                needed=True,
+                definition_id=released.id,
+                reason="已發布版未引用唯一一支啟用中的轉接工具",
+            )
+        await _insert_event(
+            session,
+            workflow_id=workflow_id,
+            action="backfill",
+            actor=deploy_actor(),
+            to_definition_id=released.id,
+        )
+    return BackfillResult(needed=True, definition_id=released.id, tool_uuid=tool_uuid)
