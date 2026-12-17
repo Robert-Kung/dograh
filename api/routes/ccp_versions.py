@@ -16,7 +16,7 @@ import os
 import secrets
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 
 from api.services.ccp import admission as adm
 from api.services.ccp import tenant_header as th
@@ -99,3 +99,23 @@ async def backfill_snapshot(workflow_id: int, organization_id: FirstTenant):
         "tool_uuid": result.tool_uuid,
         "reason": result.reason,
     }
+
+
+@internal_router.get("/workflows/{workflow_id}/export")
+async def export_version(
+    workflow_id: int,
+    organization_id: FirstTenant,
+    definition_id: int | None = Query(None),
+    x_ccp_actor: Annotated[str | None, Header(alias=ver.ACTOR_HEADER)] = None,
+):
+    try:
+        return await ver.export_version(
+            workflow_id,
+            organization_id,
+            ver.cli_actor(x_ccp_actor),
+            definition_id=definition_id,
+        )
+    except ver.VersionError as exc:
+        raise _http(exc) from None
+    except adm.ValidatorUnavailable:
+        raise _unavailable() from None

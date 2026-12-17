@@ -20,10 +20,12 @@ rule of its own beyond the lifecycle preconditions in the design.
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Awaitable, Callable
+import socket
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from loguru import logger
@@ -146,10 +148,13 @@ def editor_actor(raw: str | None) -> Actor:
 
 
 def cli_actor(raw: str | None) -> Actor:
-    """Actor sent by ``workflow-version.sh`` (``cli:<user>@<host>``), filtered."""
-    value = (raw or "").strip()
-    if value.startswith("cli:"):
-        value = value[4:]
+    """Actor sent by ``workflow-version.sh`` (``cli:<user>@<host>``), filtered.
+
+    No header (a hand-run container) records ``cli:unknown``.
+    """
+    value = (raw or "").strip().removeprefix("cli:")
+    if not value:
+        return Actor("cli:unknown", CHANNEL_CLI)
     user, _, host = value.partition("@")
     checker = adm.load().checker
     parts = [checker.safe_ident(user)] + ([checker.safe_ident(host)] if host else [])
@@ -640,3 +645,173 @@ async def backfill(workflow_id: int, organization_id: int) -> BackfillResult:
             to_definition_id=released.id,
         )
     return BackfillResult(needed=True, definition_id=released.id, tool_uuid=tool_uuid)
+
+
+# ── D5 export ───────────────────────────────────────────────────────────────
+
+EXPORT_FORMAT = "ccp-workflow-export/1"
+
+
+def canonical_export_bytes(document: dict) -> bytes:
+    """The bytes the export hash covers: the document without ``sha256``,
+    UTF-8, sorted keys, no whitespace, non-ASCII kept (design D5, r2 R24)."""
+    body = {key: value for key, value in document.items() if key != "sha256"}
+    return json.dumps(
+        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def export_sha256(document: dict) -> str:
+    return hashlib.sha256(canonical_export_bytes(document)).hexdigest()
+
+
+def _keyed(value: Any, key: str) -> Iterator[Any]:
+    """Every value stored under ``key``, at any depth."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k == key:
+                yield v
+            yield from _keyed(v, key)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _keyed(item, key)
+
+
+def mcp_filter_refs(workflow_json: Any) -> list[str]:
+    """Tool UUIDs used as ``mcp_tool_filters`` keys (sorted, unique)."""
+    refs: set[str] = set()
+    for filters in _keyed(workflow_json, "mcp_tool_filters"):
+        if filters is None:
+            continue
+        if not isinstance(filters, dict):
+            raise Invalid("內容不過現行驗證", ["節點的 mcp_tool_filters 不是物件"])
+        refs.update(filters)
+    return sorted(refs)
+
+
+async def _tool_names(session, organization_id: int, uuids: list[str]) -> dict:
+    if not uuids:
+        return {}
+    rows = (
+        await session.execute(
+            text(
+                "SELECT tool_uuid, name FROM tools "
+                "WHERE organization_id = :o AND tool_uuid = ANY(:u)"
+            ),
+            {"o": organization_id, "u": list(uuids)},
+        )
+    ).all()
+    return {row.tool_uuid: row.name for row in rows}
+
+
+async def _export_transfer_config(
+    session, organization_id: int, target, is_current: bool, transfer_refs: list
+) -> dict | None:
+    """Speech layer of the managed transfer tool the version references.
+
+    The current released version exports the tool's live value (what calls use
+    now); an older version exports its snapshot — what a rollback to it would
+    restore — and the live value when it has none (design D3〈產生新版本〉).
+    """
+    if not transfer_refs:
+        return None
+    if len(transfer_refs) > 1:
+        raise Invalid(
+            "版本引用多支轉接工具，無法匯出",
+            [f"版本引用 {len(transfer_refs)} 支轉接工具（須至多一支）"],
+        )
+    tool_uuid = transfer_refs[0]
+    config = None
+    if not is_current:
+        snapshot = (
+            await session.execute(
+                text(
+                    "SELECT config FROM ccp_version_tool_snapshots "
+                    "WHERE definition_id = :d AND tool_uuid = :t "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                {"d": target.id, "t": tool_uuid},
+            )
+        ).one_or_none()
+        if snapshot is not None:
+            config = _json(snapshot.config)
+    if config is None:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT definition FROM tools "
+                    "WHERE organization_id = :o AND tool_uuid = :t"
+                ),
+                {"o": organization_id, "t": tool_uuid},
+            )
+        ).one()
+        config = _tool_config(row)
+    return adm.transfer_speech_layer(config, strip_deployment=True)
+
+
+async def export_version(
+    workflow_id: int,
+    organization_id: int,
+    actor: Actor,
+    definition_id: int | None = None,
+) -> dict:
+    """The export file of a published version (default: the current one).
+
+    No ``workflow_configurations`` / ``template_context_variables``; refused
+    (422) when the graph fails D6 or the transfer config fails ``shape="tool"``.
+    Writes an ``export`` event carrying the file hash.
+    """
+    async with _Transaction() as session:
+        workflow = await _lock_workflow(session, workflow_id, organization_id)
+        if definition_id is None:
+            target = await _released(session, workflow)
+        else:
+            target = await _definition(session, definition_id, workflow_id)
+            if target is None:
+                raise NotFound("版本不存在")
+            if target.published_at is None:
+                raise Invalid("只能匯出曾經發布的版本")
+        workflow_json = _json(target.workflow_json)
+        try:
+            await adm.check_workflow(organization_id, workflow_json, session=session)
+            refs = sorted(
+                set(adm.tool_refs(workflow_json)) | set(mcp_filter_refs(workflow_json))
+            )
+            categories = await adm.resolve_tool_categories(
+                organization_id, refs, session=session
+            )
+            transfer_config = await _export_transfer_config(
+                session,
+                organization_id,
+                target,
+                target.id == workflow.released_definition_id,
+                sorted(u for u, c in categories.items() if c == "transfer_call"),
+            )
+        except adm.AdmissionRejected as exc:
+            raise Invalid("內容不過現行驗證", exc.problems) from None
+        names = await _tool_names(session, organization_id, refs)
+        anchor = workflow_json.get("template_version")
+        document = {
+            "format": EXPORT_FORMAT,
+            "workflow_name": workflow.name,
+            "version_number": target.version_number,
+            "template_anchor": anchor if isinstance(anchor, str) else None,
+            "workflow_json": workflow_json,
+            "tool_refs": {
+                u: {"category": categories[u], "name": names.get(u)} for u in refs
+            },
+            "transfer_config": transfer_config,
+            "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            # Self-reported and untrusted on import; for humans only.
+            "source_host": adm.load().checker.safe_ident(socket.gethostname()),
+        }
+        document["sha256"] = export_sha256(document)
+        await _insert_event(
+            session,
+            workflow_id=workflow_id,
+            action="export",
+            actor=actor,
+            from_definition_id=target.id,
+            source_sha256=document["sha256"],
+        )
+    return document

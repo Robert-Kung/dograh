@@ -89,3 +89,29 @@ async def test_backfill_of_another_organizations_workflow_is_not_found(pair):
         )
     assert (as_second.status_code, foreign.status_code) == (404, 404)
     await _untouched(world, second_wf)
+
+
+async def test_export_of_another_organizations_workflow_is_not_found(pair):
+    world, first, _first_wf, second, second_wf = pair
+    second_released = (
+        await world.one(
+            "SELECT released_definition_id AS d FROM workflows WHERE id = :w",
+            w=second_wf,
+        )
+    ).d
+    async with _client() as c:
+        as_second = await c.get(
+            f"{INTERNAL}/{second_wf}/export", headers=_internal(second.id)
+        )
+        foreign = await c.get(
+            f"{INTERNAL}/{second_wf}/export", headers=_internal(first.id)
+        )
+        foreign_definition = await c.get(
+            f"{INTERNAL}/{_first_wf}/export",
+            params={"definition_id": second_released},
+            headers=_internal(first.id),
+        )
+    assert (as_second.status_code, foreign.status_code) == (404, 404)
+    assert foreign_definition.status_code == 404
+    assert second.tools["transfer"] not in foreign_definition.text
+    await _untouched(world, second_wf)
