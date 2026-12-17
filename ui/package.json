@@ -18,7 +18,8 @@
     "test:node-edit-form": "node --import ./scripts/render-loader.mjs scripts/node-edit-form.test.tsx",
     "test:spec-seed": "node --import ./scripts/render-loader.mjs scripts/spec-seed.test.tsx",
     "test:publish-result": "node --import ./scripts/render-loader.mjs scripts/publish-result.test.mts",
-    "test:ccp-versioning": "node --import ./scripts/render-loader.mjs scripts/ccp-versioning.test.mts"
+    "test:ccp-versioning": "node --import ./scripts/render-loader.mjs scripts/ccp-versioning.test.mts",
+    "test:version-panel": "node --import ./scripts/render-loader.mjs scripts/version-history-panel.test.tsx"
   },
   "dependencies": {
     "@dagrejs/dagre": "^1.1.4",

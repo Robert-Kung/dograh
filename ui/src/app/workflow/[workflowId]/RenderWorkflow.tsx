@@ -9,8 +9,9 @@ import {
 import { BrushCleaning, Maximize2, Minus, Plus, Settings } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
 
-import { createWorkflowDraftApiV1WorkflowWorkflowIdCreateDraftPost, getWorkflowVersionsApiV1WorkflowWorkflowIdVersionsGet, listDocumentsApiV1KnowledgeBaseDocumentsGet, listRecordingsApiV1WorkflowRecordingsGet, listToolsApiV1ToolsGet } from '@/client';
+import { createWorkflowDraftApiV1WorkflowWorkflowIdCreateDraftPost, discardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPost, getVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGet, getWorkflowVersionsApiV1WorkflowWorkflowIdVersionsGet, listDocumentsApiV1KnowledgeBaseDocumentsGet, listRecordingsApiV1WorkflowRecordingsGet, listToolsApiV1ToolsGet, rollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPost } from '@/client';
 import type { DocumentResponseSchema, RecordingResponseSchema, ToolResponse } from '@/client/types.gen';
 import { useNodeSpecs } from "@/components/flow/renderer";
 import { FlowEdge, FlowNode, NodeType } from "@/components/flow/types";
@@ -19,7 +20,9 @@ import { Sheet, SheetContent } from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useOnboarding } from '@/context/OnboardingContext';
 // customer-center-platform fork（母 repo W2d task 2.2）：app 層唯讀訊號。
-import { useCcpReadOnly } from '@/lib/ccp/access';
+import { useCcpAccess, useCcpReadOnly } from '@/lib/ccp/access';
+// customer-center-platform fork（g2-single-source-console D10）：版本回退與捨棄草稿。
+import { loadVersionMeta, mergeVersionMeta, rollbackQuery, runDiscard, runRollback, type VersionMeta } from '@/lib/ccp/versioning';
 import { WorkflowConfigurations } from '@/types/workflow-configurations';
 
 import AddNodePanel from "../../../components/flow/AddNodePanel";
@@ -32,6 +35,7 @@ import { WorkflowEditorHeader } from "./components/WorkflowEditorHeader";
 import { WorkflowTesterPanel } from './components/WorkflowTesterPanel';
 import { WorkflowProvider } from "./contexts/WorkflowContext";
 import { useWorkflowState } from "./hooks/useWorkflowState";
+import { useWorkflowStore } from './stores/workflowStore';
 import { layoutNodes } from './utils/layoutNodes';
 
 const edgeTypes = {
@@ -88,6 +92,7 @@ function RenderWorkflow({
     const [versionsLoadingMore, setVersionsLoadingMore] = useState(false);
     const [versionsHasMore, setVersionsHasMore] = useState(false);
     const [activeVersionId, setActiveVersionId] = useState<number | null>(null);
+    const [versionMeta, setVersionMeta] = useState<VersionMeta | null>(null);
     const hasAutoOpenedTester = useRef(false);
     // Version info that updates immediately from the GET/save/publish responses.
     const [currentVersionNumber, setCurrentVersionNumber] = useState<number | null>(initialVersionNumber ?? null);
@@ -152,21 +157,32 @@ function RenderWorkflow({
     // Pagination keeps the panel snappy when a workflow has accumulated a long
     // history — `workflow_json` is shipped per row, so loading hundreds at once
     // is expensive on the wire.
-    const fetchVersions = useCallback(async (force = false) => {
-        if (versionsFetched.current && !force) return;
+    const fetchVersionMeta = useCallback((offset: number) => loadVersionMeta(() =>
+        getVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGet({
+            path: { workflow_id: workflowId },
+            query: { limit: VERSIONS_PAGE_SIZE, offset },
+        })), [workflowId]);
+
+    const fetchVersions = useCallback(async (force = false): Promise<WorkflowVersion | undefined> => {
+        if (versionsFetched.current && !force) return undefined;
         setVersionsLoading(true);
+        let current: WorkflowVersion | undefined;
         try {
-            const response = await getWorkflowVersionsApiV1WorkflowWorkflowIdVersionsGet({
-                path: { workflow_id: workflowId },
-                query: { limit: VERSIONS_PAGE_SIZE, offset: 0 },
-            });
+            const [response, meta] = await Promise.all([
+                getWorkflowVersionsApiV1WorkflowWorkflowIdVersionsGet({
+                    path: { workflow_id: workflowId },
+                    query: { limit: VERSIONS_PAGE_SIZE, offset: 0 },
+                }),
+                fetchVersionMeta(0),
+            ]);
+            setVersionMeta(meta);
             const data = response.data as WorkflowVersion[] | undefined;
             if (data) {
                 setVersions(data);
                 setVersionsHasMore(data.length === VERSIONS_PAGE_SIZE);
                 // Set active version to draft if exists, else published.
                 // Both live on the newest page so the first fetch always sees them.
-                const current = data.find((v) => v.status === "draft") ?? data.find((v) => v.status === "published");
+                current = data.find((v) => v.status === "draft") ?? data.find((v) => v.status === "published");
                 if (current) {
                     setActiveVersionId(current.id);
                     setCurrentVersionNumber(current.version_number);
@@ -177,16 +193,21 @@ function RenderWorkflow({
         } finally {
             setVersionsLoading(false);
         }
-    }, [workflowId]);
+        return current;
+    }, [workflowId, fetchVersionMeta]);
 
     const handleLoadMoreVersions = useCallback(async () => {
         if (versionsLoadingMore || !versionsHasMore) return;
         setVersionsLoadingMore(true);
         try {
-            const response = await getWorkflowVersionsApiV1WorkflowWorkflowIdVersionsGet({
-                path: { workflow_id: workflowId },
-                query: { limit: VERSIONS_PAGE_SIZE, offset: versions.length },
-            });
+            const [response, meta] = await Promise.all([
+                getWorkflowVersionsApiV1WorkflowWorkflowIdVersionsGet({
+                    path: { workflow_id: workflowId },
+                    query: { limit: VERSIONS_PAGE_SIZE, offset: versions.length },
+                }),
+                fetchVersionMeta(versions.length),
+            ]);
+            setVersionMeta((prev) => mergeVersionMeta(prev, meta));
             const data = response.data as WorkflowVersion[] | undefined;
             if (data) {
                 setVersions((prev) => [...prev, ...data]);
@@ -195,7 +216,7 @@ function RenderWorkflow({
         } finally {
             setVersionsLoadingMore(false);
         }
-    }, [workflowId, versions.length, versionsLoadingMore, versionsHasMore]);
+    }, [workflowId, versions.length, versionsLoadingMore, versionsHasMore, fetchVersionMeta]);
 
     const handleOpenVersionPanel = useCallback(() => {
         setIsVersionPanelOpen(true);
@@ -243,6 +264,7 @@ function RenderWorkflow({
     // `isViewingHistoricalVersion` 本身保留給**版本**語意的地方（回到草稿、版本標籤、
     // 測試器的「先回草稿」提示），那些文案對唯讀角色講不通。
     const ccpReadOnly = useCcpReadOnly();
+    const ccpAccess = useCcpAccess();
     const isReadOnly = ccpReadOnly || isViewingHistoricalVersion;
 
     useEffect(() => {
@@ -293,6 +315,47 @@ function RenderWorkflow({
         setCurrentVersionStatus("published");
         fetchVersions(true);
     }, [fetchVersions]);
+
+    // customer-center-platform fork（g2-single-source-console D10）：回退與捨棄成功後，
+    // 伺服器端的目前版本已換成已發布版（workflows 表三欄也還原），編輯器跟著載入它：
+    // 節點圖、設定、範本變數、字典一併換掉，免得之後存檔把舊草稿的值寫回去。
+    const reloadCurrentVersion = useCallback(async () => {
+        const current = await fetchVersions(true);
+        if (!current) return;
+        setNodes((current.workflow_json.nodes ?? []) as FlowNode[]);
+        setEdges((current.workflow_json.edges ?? []) as FlowEdge[]);
+        const store = useWorkflowStore.getState();
+        if (current.workflow_configurations) {
+            const configurations = current.workflow_configurations as WorkflowConfigurations;
+            store.setWorkflowConfigurations(configurations);
+            store.setDictionary(configurations.dictionary ?? '');
+        }
+        store.setTemplateContextVariables(current.template_context_variables ?? {});
+        setIsDirty(false);
+    }, [fetchVersions, setNodes, setEdges, setIsDirty]);
+
+    const handleRollback = useCallback((version: WorkflowVersion) => runRollback({
+        workflowId,
+        targetVersionNumber: version.version_number,
+        rollback: () => rollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPost({
+            path: { workflow_id: workflowId, definition_id: version.id },
+            query: rollbackQuery(versionMeta?.draft_id ?? null),
+        }),
+        toast,
+        onRolledBack: () => { void reloadCurrentVersion(); },
+        onFailed: () => { void fetchVersions(true); },
+    }), [workflowId, versionMeta, reloadCurrentVersion, fetchVersions]);
+
+    const handleDiscardDraft = useCallback((draft: WorkflowVersion) => runDiscard({
+        workflowId,
+        discard: () => discardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPost({
+            path: { workflow_id: workflowId },
+            query: { expected_draft_id: draft.id },
+        }),
+        toast,
+        onDiscarded: () => { void reloadCurrentVersion(); },
+        onFailed: () => { void fetchVersions(true); },
+    }), [workflowId, reloadCurrentVersion, fetchVersions]);
 
     // Compute version label for the header.
     // Uses currentVersionNumber/Status which update immediately from save responses,
@@ -754,6 +817,10 @@ function RenderWorkflow({
                     hasMore={versionsHasMore}
                     loadingMore={versionsLoadingMore}
                     onLoadMore={handleLoadMoreVersions}
+                    access={ccpAccess}
+                    meta={versionMeta}
+                    onRollback={handleRollback}
+                    onDiscardDraft={handleDiscardDraft}
                 />
 
                 <PhoneCallDialog
