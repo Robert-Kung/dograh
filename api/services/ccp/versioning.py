@@ -20,7 +20,9 @@ rule of its own beyond the lifecycle preconditions in the design.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
+import hmac
 import json
 import re
 import socket
@@ -1149,6 +1151,384 @@ async def export_version(
             source_sha256=document["sha256"],
         )
     return document
+
+
+# ── D5 import ───────────────────────────────────────────────────────────────
+
+#: Same caps as the editor gateway (``limits.py``: 1 MiB, depth 100;
+#: ``admission.py``: 32 tool references).
+IMPORT_MAX_BYTES = 1 * 1024 * 1024
+IMPORT_MAX_DEPTH = 100
+
+EXPORT_KEYS = frozenset(
+    {
+        "format",
+        "workflow_name",
+        "version_number",
+        "template_anchor",
+        "workflow_json",
+        "tool_refs",
+        "transfer_config",
+        "exported_at",
+        "source_host",
+        "sha256",
+    }
+)
+_EXPORT_REQUIRED = ("format", "workflow_json", "tool_refs", "sha256")
+_TOOL_REF_KEYS = frozenset({"category", "name"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+IMPORT_SOURCE_IMPORT = "import"
+IMPORT_SOURCE_TEMPLATE = "template"
+_IMPORT_ACTIONS = {
+    IMPORT_SOURCE_IMPORT: "import",
+    IMPORT_SOURCE_TEMPLATE: "load_template",
+}
+IMPORT_NOTICE = (
+    "文字試問不含附帶的工具設定，發布後才生效；試問抓不到只在特定條件觸發的內容，"
+    "請逐行讀過 prompt 差異"
+)
+
+
+class TooLarge(VersionError):
+    status = 413
+
+
+def _depth(value: Any) -> int:
+    """Iterative depth (a recursive walk over a hostile document overflows)."""
+    depth, frontier = 0, [(value, 1)]
+    while frontier:
+        node, level = frontier.pop()
+        depth = max(depth, level)
+        if level > IMPORT_MAX_DEPTH:
+            return level
+        if isinstance(node, dict):
+            frontier.extend((v, level + 1) for v in node.values())
+        elif isinstance(node, list):
+            frontier.extend((v, level + 1) for v in node)
+    return depth
+
+
+def parse_import(raw: bytes) -> dict:
+    """Size, JSON, depth, then the export file's own shape and hash (D5 1–3).
+
+    413 over the gateway caps; 422 for anything that is not an untampered
+    ``ccp-workflow-export/1`` file. Names keys only, never values.
+    """
+    if len(raw) > IMPORT_MAX_BYTES:
+        raise TooLarge(f"匯入檔超過上限（{IMPORT_MAX_BYTES} 位元組）")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except RecursionError:
+        raise TooLarge(f"匯入檔巢狀深度超過上限（{IMPORT_MAX_DEPTH}）") from None
+    except (UnicodeDecodeError, ValueError):
+        raise Invalid("匯入檔不是 UTF-8 JSON") from None
+    if _depth(document) > IMPORT_MAX_DEPTH:
+        raise TooLarge(f"匯入檔巢狀深度超過上限（{IMPORT_MAX_DEPTH}）")
+    if not isinstance(document, dict):
+        raise Invalid("匯入檔不是物件")
+    ident = adm.load().checker.safe_ident
+    extra = sorted(k for k in document if k not in EXPORT_KEYS)
+    if extra:
+        raise Invalid(
+            "匯入檔含不允許的欄位",
+            [f"匯入檔含不允許的欄位：{ident(k)}" for k in extra],
+        )
+    missing = [k for k in _EXPORT_REQUIRED if k not in document]
+    if missing:
+        raise Invalid("匯入檔缺少欄位", [f"匯入檔缺少欄位：{k}" for k in missing])
+    if document["format"] != EXPORT_FORMAT:
+        raise Invalid(f"不認得的匯入檔格式（須為 {EXPORT_FORMAT}）")
+    sha = document["sha256"]
+    if not isinstance(sha, str) or not _SHA256_RE.match(sha):
+        raise Invalid("匯入檔的 sha256 不是 64 位小寫十六進位")
+    if not hmac.compare_digest(sha, export_sha256(document)):
+        raise Invalid("匯入檔內容與 sha256 不符")
+    if not isinstance(document["workflow_json"], dict):
+        raise Invalid("匯入檔的 workflow_json 不是物件")
+    refs = document["tool_refs"]
+    if not isinstance(refs, dict):
+        raise Invalid("匯入檔的 tool_refs 不是物件")
+    if len(refs) > adm.MAX_TOOL_REFS:
+        raise TooLarge(
+            f"匯入檔的工具引用數超過上限（{len(refs)} > {adm.MAX_TOOL_REFS}）"
+        )
+    for value in refs.values():
+        if not isinstance(value, dict) or set(value) != _TOOL_REF_KEYS:
+            stray = (
+                sorted(set(value) - _TOOL_REF_KEYS) if isinstance(value, dict) else []
+            )
+            raise Invalid(
+                "匯入檔的 tool_refs 形狀不符",
+                [
+                    f"tool_refs 的項目只能有 category 與 name（多出：{ident(k)}）"
+                    for k in stray
+                ]
+                or ["tool_refs 的項目只能有 category 與 name"],
+            )
+    config = document.get("transfer_config")
+    if config is not None and not isinstance(config, dict):
+        raise Invalid("匯入檔的 transfer_config 不是物件")
+    return document
+
+
+async def _map_tools(session, organization_id: int, document: dict) -> dict[str, str]:
+    """Source tool UUID → this organization's tool, by category (D5 step 4).
+
+    ``transfer_call`` → the single active managed transfer tool; ``mcp`` → the
+    single active kb tool (restricted, one fixed definition); ``end_call`` →
+    the active ``end_call`` tool of the same name. Anything else, or no single
+    match, is refused naming the tool.
+    """
+    ident = adm.load().checker.safe_ident
+    workflow_json = document["workflow_json"]
+    try:
+        used = set(adm.tool_refs(workflow_json)) | set(mcp_filter_refs(workflow_json))
+    except adm.AdmissionRejected as exc:
+        raise Invalid("內容不過現行驗證", exc.problems) from None
+    refs: dict = document["tool_refs"]
+    unlisted = sorted(used - set(refs))
+    if unlisted:
+        raise Invalid(
+            "匯入檔的節點引用了 tool_refs 未列出的工具",
+            [f"未列於 tool_refs 的工具引用 {len(unlisted)} 個"],
+        )
+    if document.get("transfer_config") is not None and not any(
+        str(r.get("category")).casefold() == "transfer_call" for r in refs.values()
+    ):
+        raise Invalid("transfer_config 只接受轉接工具，但匯入檔未引用轉接工具")
+
+    async def single(sql: str, **params) -> list[str]:
+        rows = await session.execute(text(sql), {"o": organization_id, **params})
+        return [r.tool_uuid for r in rows]
+
+    mapping: dict[str, str] = {}
+    problems: list[str] = []
+    for source, ref in sorted(refs.items()):
+        category = str(ref.get("category")).casefold()
+        name = ref.get("name")
+        label = f"工具〈{ident(name) if isinstance(name, str) else '?'}〉（{ident(category)}）"
+        if category == "transfer_call":
+            found = [
+                r.tool_uuid for r in await _transfer_tools(session, organization_id)
+            ]
+        elif category == "mcp":
+            found = await single(
+                "SELECT tool_uuid FROM tools WHERE organization_id = :o"
+                " AND category = 'mcp' AND status = 'active' ORDER BY id"
+            )
+        elif category == "end_call":
+            if not isinstance(name, str) or not name:
+                problems.append(f"{label}：end_call 工具須有名稱才能對應")
+                continue
+            found = await single(
+                "SELECT tool_uuid FROM tools WHERE organization_id = :o"
+                " AND category = 'end_call' AND status = 'active' AND name = :n"
+                " ORDER BY id",
+                n=name,
+            )
+            if not found:
+                problems.append(f"目標主機缺少 end_call 工具〈{ident(name)}〉")
+                continue
+        else:
+            problems.append(f"{label}：只接受轉接、知識檢索與結束通話工具")
+            continue
+        if len(found) != 1:
+            problems.append(
+                f"{label}：目標主機須恰有一支對應工具（目前 {len(found)} 支）"
+            )
+            continue
+        mapping[source] = found[0]
+    if problems:
+        raise Invalid("匯入檔的工具無法對應到本機", problems)
+    return mapping
+
+
+def _renumber(value: Any, mapping: dict[str, str]) -> Any:
+    """``tool_uuids`` entries and ``mcp_tool_filters`` keys → target UUIDs."""
+    if isinstance(value, list):
+        return [_renumber(v, mapping) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out: dict = {}
+    for key, item in value.items():
+        if key == "tool_uuids" and isinstance(item, list):
+            out[key] = list(dict.fromkeys(mapping.get(u, u) for u in item))
+        elif key == "mcp_tool_filters" and isinstance(item, dict):
+            out[key] = {
+                mapping.get(k, k): _renumber(v, mapping) for k, v in item.items()
+            }
+        else:
+            out[key] = _renumber(item, mapping)
+    return out
+
+
+def _speech_texts(workflow_json: Any) -> dict[str, str]:
+    """Prompt and spoken text per node / edge, for the full-text diff."""
+    ident = adm.load().checker.safe_ident
+    texts: dict[str, str] = {}
+    graph = workflow_json if isinstance(workflow_json, dict) else {}
+    for kind, items, fields in (
+        ("節點", graph.get("nodes") or [], ("prompt", "greeting")),
+        ("連線", graph.get("edges") or [], ("transition_speech",)),
+    ):
+        for item in items:
+            data = item.get("data") if isinstance(item, dict) else None
+            if not isinstance(data, dict):
+                continue
+            for field in fields:
+                if isinstance(data.get(field), str):
+                    texts[f"{kind} {ident(str(item.get('id')))} 的 {field}"] = data[
+                        field
+                    ]
+    return texts
+
+
+def prompt_diff(released_json: Any, draft_json: Any) -> list[dict]:
+    """Full-text unified diff of every prompt / spoken text that differs."""
+    old, new = _speech_texts(released_json), _speech_texts(draft_json)
+    diffs = []
+    for where in sorted(set(old) | set(new)):
+        before, after = old.get(where, ""), new.get(where, "")
+        if before == after:
+            continue
+        lines_before, lines_after = before.splitlines(), after.splitlines()
+        diff = difflib.unified_diff(
+            lines_before,
+            lines_after,
+            fromfile="已發布版",
+            tofile="匯入草稿",
+            lineterm="",
+            n=max(len(lines_before), len(lines_after)),
+        )
+        diffs.append({"where": where, "diff": "\n".join(diff)})
+    return diffs
+
+
+_SUMMARY_LENGTH = 120
+
+
+def _summary(value: Any) -> str:
+    rendered = json.dumps(value, ensure_ascii=False)
+    if len(rendered) > _SUMMARY_LENGTH:
+        return rendered[: _SUMMARY_LENGTH - 1] + "…"
+    return rendered
+
+
+def tool_diff(live: dict, attached: dict) -> list[dict]:
+    """Speech-layer fields where the attached config differs from the live tool."""
+    current, imported = _speech_layer_lenient(live), _speech_layer_lenient(attached)
+    return [
+        {
+            "field": field,
+            "current": _summary(current.get(field)),
+            "imported": _summary(imported.get(field)),
+        }
+        for field in changed_fields(live, attached)
+    ]
+
+
+@dataclass(frozen=True)
+class ImportResult:
+    definition_id: int
+    version_number: int
+    discarded_draft_id: int | None
+    tool_diff: list[dict]
+    prompt_diff: list[dict]
+
+
+async def import_version(
+    workflow_id: int,
+    organization_id: int,
+    actor: Actor,
+    document: dict,
+    *,
+    discard_draft: bool = False,
+    expected_draft_id: int | None = None,
+    source: str = IMPORT_SOURCE_IMPORT,
+) -> ImportResult:
+    """Create a draft from a parsed export file (:func:`parse_import`; D5 4–8).
+
+    Host-bound references are refused; tools are mapped by category and
+    renumbered; the graph passes D6 with the top-level whitelist and the
+    transfer config passes ``TransferCallConfig`` + ``shape="tool"``. The draft
+    takes the released version's settings; the transfer config waits in
+    ``ccp_draft_tool_configs`` until publish. Under the workflow row lock, so
+    it serialises with publish, rollback and discard.
+    """
+    workflow_json = document["workflow_json"]
+    transfer_config = document.get("transfer_config")
+    host = host_refs(workflow_json) + transfer_host_refs(transfer_config)
+    if host:
+        raise Invalid(
+            "匯入檔引用只在來源主機有效的素材",
+            list(
+                dict.fromkeys(
+                    f"{r.where} 只在來源主機有效（錄音與文件在本機另建）" for r in host
+                )
+            ),
+        )
+    attached = None
+    if transfer_config is not None:
+        try:
+            attached = adm.transfer_speech_layer(
+                transfer_config, strip_deployment=False
+            )
+        except adm.AdmissionRejected as exc:
+            raise Invalid("附帶的轉接工具設定不過驗證", exc.problems) from None
+
+    async with _Transaction() as session:
+        workflow = await _lock_workflow(session, workflow_id, organization_id)
+        released = await _released(session, workflow)
+        draft = await _lock_draft(session, workflow_id)
+        if draft is not None:
+            if not discard_draft:
+                raise Conflict("已有未發布的草稿；須明確捨棄草稿才能匯入")
+            await _discard_draft(session, workflow, draft, expected_draft_id, actor)
+        mapping = await _map_tools(session, organization_id, document)
+        mapped = _renumber(workflow_json, mapping)
+        try:
+            await adm.check_workflow(
+                organization_id, mapped, session=session, top_level_whitelist=True
+            )
+        except adm.AdmissionRejected as exc:
+            raise Invalid("內容不過現行驗證", exc.problems) from None
+
+        new = await _insert_definition(session, workflow_id, mapped, released.id)
+        await _sync_workflow_columns(session, workflow_id, new.id)
+        diff_tools: list[dict] = []
+        if attached is not None:
+            await session.execute(
+                text(
+                    "INSERT INTO ccp_draft_tool_configs (definition_id, config,"
+                    " source, source_sha256) VALUES (:d, CAST(:c AS jsonb), :s, :sha)"
+                ),
+                {
+                    "d": new.id,
+                    "c": _dumps(attached),
+                    "s": source,
+                    "sha": document["sha256"],
+                },
+            )
+            tools = await _transfer_tools(session, organization_id)
+            if len(tools) == 1:
+                diff_tools = tool_diff(_tool_config(tools[0]), attached)
+        await _insert_event(
+            session,
+            workflow_id=workflow_id,
+            action=_IMPORT_ACTIONS[source],
+            actor=actor,
+            from_definition_id=released.id,
+            to_definition_id=new.id,
+            source_sha256=document["sha256"],
+        )
+    return ImportResult(
+        definition_id=new.id,
+        version_number=new.version_number,
+        discarded_draft_id=draft.id if draft is not None else None,
+        tool_diff=diff_tools,
+        prompt_diff=prompt_diff(_json(released.workflow_json), mapped),
+    )
 
 
 # ── reads: /released (D9) and version-meta (D10) ────────────────────────────

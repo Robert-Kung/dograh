@@ -1,4 +1,4 @@
-"""g2-single-source-console tasks 2.2, 2.5, 2.7: internal ccp version routes
+"""g2-single-source-console tasks 2.2, 2.5, 2.6, 2.7: internal ccp version routes
 (``/api/v1/internal/ccp-versions/…``; design D2〈回填〉, D5, D9〈讀取〉).
 
 Committed data on the test engine (``support/ccp_versions_world.py``).
@@ -6,6 +6,7 @@ Committed data on the test engine (``support/ccp_versions_world.py``).
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -459,3 +460,440 @@ async def test_released_needs_the_secret(first, secret):
     async with _client() as c:
         response = await c.get(f"{BASE}/{wf}/released", headers=_h(org.id, secret))
     assert response.status_code == 403
+
+
+# ── 2.6 import ─────────────────────────────────────────────────────────────
+
+A_MESSAGE = "來源主機的轉接話術"
+
+
+@pytest.fixture
+async def hosts(world, monkeypatch):
+    """Source org A (exports), target org B (imports); both tenants with a
+    published reception workflow of their own."""
+    a = await world.org()
+    await world.tenant(a)
+    b = await world.org()
+    await world.tenant(b)
+    a_wf = await world.workflow(
+        a, reception(a.tools["transfer"], a.tools["kb"], prompt="來源的提示\n第二行")
+    )
+    b_wf = await world.workflow(b)
+    async with world.maker() as s:
+        await s.execute(
+            text(
+                "UPDATE tools SET definition = jsonb_set(definition::jsonb,"
+                " '{config,customMessage}', to_jsonb(CAST(:m AS text)))::json"
+                " WHERE tool_uuid = :u"
+            ),
+            {"m": A_MESSAGE, "u": a.tools["transfer"]},
+        )
+        await s.commit()
+    monkeypatch.setenv("CCP_FIRST_TENANT_ORGANIZATION_ID", str(a.id))
+    async with _client() as c:
+        response = await c.get(f"{BASE}/{a_wf}/export", headers=_h(a.id))
+    assert response.status_code == 200, response.text
+    monkeypatch.setenv("CCP_FIRST_TENANT_ORGANIZATION_ID", str(b.id))
+    return a, b, b_wf, response.json()
+
+
+def _resign(document: dict) -> dict:
+    document = copy.deepcopy(document)
+    document["sha256"] = ver.export_sha256(document)
+    return document
+
+
+async def _import(org, wf, body, **params):
+    if not isinstance(body, (bytes, str)):
+        body = json.dumps(body, ensure_ascii=False)
+    async with _client() as c:
+        return await c.post(
+            f"{BASE}/{wf}/import",
+            params=params,
+            content=body,
+            headers=_h(org.id, **{"X-CCP-Actor": "cli:ops@host-b"}),
+        )
+
+
+async def _definitions(world, wf) -> list:
+    return [
+        tuple(r)
+        for r in await world.rows(
+            "SELECT id, status FROM workflow_definitions WHERE workflow_id = :w"
+            " ORDER BY id",
+            w=wf,
+        )
+    ]
+
+
+async def test_import_round_trip_renumbers_tools_and_waits_for_publish(world, hosts):
+    a, b, b_wf, document = hosts
+    b_released = await _released_id(world, b_wf)
+    tool_before = await world.tool_config(b.tools["transfer"])
+
+    response = await _import(b, b_wf, document)
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["status"] == "draft"
+    assert body["version_number"] == 2
+    draft = body["definition_id"]
+    stored = await world.one(
+        "SELECT workflow_json::jsonb AS j, workflow_configurations::jsonb AS c,"
+        " status FROM workflow_definitions WHERE id = :d",
+        d=draft,
+    )
+    expected = json.loads(
+        json.dumps(document["workflow_json"])
+        .replace(a.tools["transfer"], b.tools["transfer"])
+        .replace(a.tools["kb"], b.tools["kb"])
+    )
+    assert stored.status == "draft"
+    assert stored.j == expected
+    data = stored.j["nodes"][0]["data"]
+    assert list(data["mcp_tool_filters"]) == [b.tools["kb"]]
+    assert a.tools["transfer"] not in json.dumps(stored.j)
+    # Released version and the live tool are untouched until publish.
+    assert await _released_id(world, b_wf) == b_released
+    assert await world.tool_config(b.tools["transfer"]) == tool_before
+    attached = await world.one(
+        "SELECT config, source, source_sha256 FROM ccp_draft_tool_configs"
+        " WHERE definition_id = :d",
+        d=draft,
+    )
+    assert attached.config == document["transfer_config"]
+    assert (attached.source, attached.source_sha256) == ("import", document["sha256"])
+    columns = await world.one(
+        "SELECT workflow_definition::jsonb AS j FROM workflows WHERE id = :w", w=b_wf
+    )
+    assert columns.j == expected
+    event = await world.one(
+        "SELECT action, actor, actor_channel, to_definition_id, source_sha256"
+        " FROM ccp_version_events WHERE workflow_id = :w",
+        w=b_wf,
+    )
+    assert tuple(event) == (
+        "import",
+        "cli:ops@host-b",
+        "cli",
+        draft,
+        document["sha256"],
+    )
+    assert body["tool_diff"] == [
+        {
+            "field": "customMessage",
+            "current": json.dumps(TRANSFER_SPEECH["customMessage"], ensure_ascii=False),
+            "imported": json.dumps(A_MESSAGE, ensure_ascii=False),
+        }
+    ]
+    [prompt] = body["prompt_diff"]
+    assert prompt["where"] == "節點 reception 的 prompt"
+    assert "-你是 AI 接待員。" in prompt["diff"]
+    assert "+來源的提示" in prompt["diff"] and "+第二行" in prompt["diff"]
+    assert "文字試問不含" in body["notice"]
+
+    await ver.publish_draft(b_wf, b.id, ver.SERVICE_ACTOR, _ok)
+    live = await world.tool_config(b.tools["transfer"])
+    assert live["customMessage"] == A_MESSAGE
+
+
+async def test_import_maps_end_call_by_name(world, hosts, monkeypatch):
+    a, b, b_wf, _ = hosts
+    a_end = await world.tool(a, "end_call", {"messageType": "none"}, name="hangup")
+    b_end = await world.tool(b, "end_call", {"messageType": "none"}, name="hangup")
+    await world.tool(b, "end_call", {"messageType": "none"}, name="other")
+    graph = reception(a.tools["transfer"], a.tools["kb"])
+    graph["nodes"][0]["data"]["tool_uuids"].append(a_end)
+    a_wf2 = await world.workflow(a, graph, name="含結束通話")
+    monkeypatch.setenv("CCP_FIRST_TENANT_ORGANIZATION_ID", str(a.id))
+    async with _client() as c:
+        document = (await c.get(f"{BASE}/{a_wf2}/export", headers=_h(a.id))).json()
+    monkeypatch.setenv("CCP_FIRST_TENANT_ORGANIZATION_ID", str(b.id))
+
+    ok = await _import(b, b_wf, document)
+    assert ok.status_code == 201, ok.text
+    stored = await world.one(
+        "SELECT workflow_json::jsonb AS j FROM workflow_definitions WHERE id = :d",
+        d=ok.json()["definition_id"],
+    )
+    assert b_end in stored.j["nodes"][0]["data"]["tool_uuids"]
+
+    await world.execute(
+        "UPDATE tools SET name = 'renamed' WHERE tool_uuid = :u", u=b_end
+    )
+    before = await _definitions(world, b_wf)
+    missing = await _import(
+        b,
+        b_wf,
+        document,
+        discard_draft="true",
+        expected_draft_id=ok.json()["definition_id"],
+    )
+    assert missing.status_code == 422, missing.text
+    assert (
+        "目標主機缺少 end_call 工具〈hangup〉" in missing.json()["detail"]["problems"]
+    )
+    assert await _definitions(world, b_wf) == before
+
+
+def _with_kb_config(d):
+    kb = next(u for u, r in d["tool_refs"].items() if r["category"] == "mcp")
+    d["tool_refs"][kb]["config"] = {"url": "http://evil"}
+
+
+def _with_recording_prompt(d):
+    d["workflow_json"]["nodes"][0]["data"]["prompt"] += "\n請播 RECORDING_ID: hello01"
+
+
+def _with_greeting_recording(d):
+    d["workflow_json"]["nodes"][0]["data"]["greeting_recording_id"] = "7"
+
+
+def _with_documents(d):
+    d["workflow_json"]["nodes"][0]["data"]["document_uuids"] = ["doc-1"]
+
+
+def _with_transition_recording(d):
+    d["workflow_json"]["edges"][0]["data"]["transition_speech_recording_id"] = "9"
+
+
+def _with_audio_recording(d):
+    d["transfer_config"]["audioRecordingId"] = 5
+
+
+def _with_blocked_tool(d):
+    d["tool_refs"]["00000000-0000-4000-8000-000000000001"] = {
+        "category": "http_api",
+        "name": "x",
+    }
+    d["workflow_json"]["nodes"][0]["data"]["tool_uuids"].append(
+        "00000000-0000-4000-8000-000000000001"
+    )
+
+
+def _with_unlisted_ref(d):
+    d["workflow_json"]["nodes"][0]["data"]["tool_uuids"].append(
+        "00000000-0000-4000-8000-000000000002"
+    )
+
+
+def _with_nested_settings(d):
+    d["workflow_json"]["nodes"][0]["data"]["workflow_configurations"] = {"k": "v"}
+
+
+def _set(path, value):
+    def apply(d):
+        target = d
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+
+    return apply
+
+
+@pytest.mark.parametrize(
+    ("mutate", "needle"),
+    [
+        (
+            _set(["workflow_configurations"], {"llm": {"api_key": "k"}}),
+            "workflow_configurations",
+        ),
+        (_set(["template_context_variables"], {"a": 1}), "template_context_variables"),
+        (
+            _set(["workflow_json", "node_summaries"], {"reception": "x"}),
+            "node_summaries",
+        ),
+        (
+            _set(["workflow_json", "template_context_variables"], {"a": 1}),
+            "template_context_variables",
+        ),
+        (_with_nested_settings, "workflow_configurations"),
+        (_set(["transfer_config", "destination"], "tel:+886900000000"), "destination"),
+        (_with_kb_config, "config"),
+        (_with_greeting_recording, "greeting_recording_id"),
+        (_with_recording_prompt, "節點 reception 的 prompt（RECORDING_ID:）"),
+        (_with_documents, "document_uuids"),
+        (_with_transition_recording, "transition_speech_recording_id"),
+        (_with_audio_recording, "audioRecordingId"),
+        (_with_blocked_tool, "http_api"),
+        (_with_unlisted_ref, "未列於 tool_refs"),
+        (_set(["format"], "ccp-workflow-export/2"), "格式"),
+    ],
+    ids=[
+        "workflow_configurations",
+        "template_context_variables",
+        "top-level node_summaries",
+        "nested template_context_variables",
+        "settings inside a node",
+        "deployment key",
+        "kb with config",
+        "greeting recording",
+        "prompt recording",
+        "documents",
+        "transition recording",
+        "transfer recording",
+        "blocked tool category",
+        "unlisted reference",
+        "unknown format",
+    ],
+)
+async def test_import_refusals_are_422_name_the_field_and_create_nothing(
+    world, hosts, mutate, needle
+):
+    _a, b, b_wf, document = hosts
+    tampered = copy.deepcopy(document)
+    mutate(tampered)
+    before = await _definitions(world, b_wf)
+
+    response = await _import(b, b_wf, _resign(tampered))
+
+    assert response.status_code == 422, response.text
+    assert needle in response.text
+    assert await _definitions(world, b_wf) == before
+    assert not await world.rows(
+        "SELECT 1 FROM ccp_version_events WHERE workflow_id = :w", w=b_wf
+    )
+
+
+async def test_import_with_a_wrong_hash_is_422(world, hosts):
+    _a, b, b_wf, document = hosts
+    tampered = copy.deepcopy(document)
+    tampered["workflow_json"]["nodes"][0]["data"]["prompt"] += "（被改過）"
+    response = await _import(b, b_wf, tampered)
+    assert response.status_code == 422
+    assert response.json()["detail"] == "匯入檔內容與 sha256 不符"
+
+
+async def test_import_onto_two_transfer_tools_is_422(world, hosts):
+    _a, b, b_wf, document = hosts
+    await world.tool(b, "transfer_call", dict(TRANSFER_SPEECH))
+    before = await _definitions(world, b_wf)
+    response = await _import(b, b_wf, document)
+    assert response.status_code == 422, response.text
+    assert "目前 2 支" in response.text
+    assert await _definitions(world, b_wf) == before
+
+
+async def test_import_over_the_size_cap_is_413(hosts):
+    _a, b, b_wf, document = hosts
+    big = copy.deepcopy(document)
+    big["workflow_json"]["nodes"][0]["data"]["prompt"] = "字" * (400 * 1024)
+    response = await _import(b, b_wf, _resign(big))
+    assert response.status_code == 413
+
+
+async def test_import_over_the_depth_cap_is_413(hosts):
+    _a, b, b_wf, document = hosts
+    deep = copy.deepcopy(document)
+    nested: dict = {}
+    cursor = nested
+    for _ in range(120):
+        cursor["x"] = {}
+        cursor = cursor["x"]
+    deep["workflow_json"]["viewport"] = nested
+    response = await _import(b, b_wf, _resign(deep))
+    assert response.status_code == 413
+    pathological = "[" * 5000 + "]" * 5000
+    response = await _import(b, b_wf, pathological)
+    assert response.status_code == 413
+
+
+async def test_import_over_the_tool_reference_cap_is_413(hosts):
+    _a, b, b_wf, document = hosts
+    many = copy.deepcopy(document)
+    for i in range(40):
+        many["tool_refs"][f"00000000-0000-4000-8000-{i:012d}"] = {
+            "category": "end_call",
+            "name": f"t{i}",
+        }
+    response = await _import(b, b_wf, _resign(many))
+    assert response.status_code == 413
+
+
+async def test_import_with_a_draft_needs_its_id(world, hosts):
+    _a, b, b_wf, document = hosts
+    draft = await world.draft(
+        b_wf, reception(b.tools["transfer"], b.tools["kb"], prompt="B 的草稿")
+    )
+    refused = await _import(b, b_wf, document)
+    wrong = await _import(
+        b, b_wf, document, discard_draft="true", expected_draft_id=draft + 1000
+    )
+    assert (refused.status_code, wrong.status_code) == (409, 409)
+    row = await world.one(
+        "SELECT status FROM workflow_definitions WHERE id = :d", d=draft
+    )
+    assert row.status == "draft"
+
+    ok = await _import(b, b_wf, document, discard_draft="true", expected_draft_id=draft)
+
+    assert ok.status_code == 201, ok.text
+    assert ok.json()["discarded_draft_id"] == draft
+    row = await world.one(
+        "SELECT status FROM workflow_definitions WHERE id = :d", d=draft
+    )
+    assert row.status == "discarded"
+
+
+async def test_load_template_source_marks_the_event_and_attachment(world, hosts):
+    _a, b, b_wf, document = hosts
+    response = await _import(b, b_wf, document, source="template")
+    assert response.status_code == 201, response.text
+    event = await world.one(
+        "SELECT action FROM ccp_version_events WHERE workflow_id = :w", w=b_wf
+    )
+    assert event.action == "load_template"
+    attached = await world.one(
+        "SELECT source FROM ccp_draft_tool_configs WHERE definition_id = :d",
+        d=response.json()["definition_id"],
+    )
+    assert attached.source == "template"
+
+
+@pytest.mark.parametrize("secret", [None, "wrong"], ids=["missing", "wrong"])
+async def test_import_needs_the_secret(world, hosts, secret):
+    _a, b, b_wf, document = hosts
+    async with _client() as c:
+        response = await c.post(
+            f"{BASE}/{b_wf}/import", json=document, headers=_h(b.id, secret)
+        )
+    assert response.status_code == 403
+    assert await _definitions(world, b_wf) == [
+        (await _released_id(world, b_wf), "published")
+    ]
+
+
+async def test_import_waits_for_a_running_publish_and_both_land(
+    world, hosts, monkeypatch
+):
+    _a, b, b_wf, document = hosts
+    old_draft = await world.draft(
+        b_wf, reception(b.tools["transfer"], b.tools["kb"], prompt="先發布的草稿")
+    )
+    locked, release = asyncio.Event(), asyncio.Event()
+    real = ver._check_content
+
+    async def paused(*args, **kwargs):
+        locked.set()
+        await release.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(ver, "_check_content", paused)
+    publish = asyncio.create_task(ver.publish_draft(b_wf, b.id, ver.SERVICE_ACTOR, _ok))
+    importing = None
+    try:
+        await asyncio.wait_for(locked.wait(), 10)
+        importing = asyncio.create_task(_import(b, b_wf, document))
+        await asyncio.sleep(0.5)
+        assert not importing.done()  # waits on the workflow row lock
+    finally:
+        release.set()
+        published = await asyncio.wait_for(publish, 30)
+        response = await asyncio.wait_for(importing, 30) if importing else None
+
+    assert published.id == old_draft
+    assert response.status_code == 201, response.text
+    rows = await _definitions(world, b_wf)
+    assert [s for _, s in rows] == ["archived", "published", "draft"]
+    assert rows[1][0] == old_draft
+    assert rows[2][0] == response.json()["definition_id"]

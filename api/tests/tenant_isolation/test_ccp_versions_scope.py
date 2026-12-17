@@ -181,3 +181,28 @@ async def test_rollback_of_another_organizations_workflow_is_not_found(pair):
     assert not await world.rows(
         "SELECT 1 FROM ccp_version_events WHERE workflow_id = :w", w=first_wf
     )
+
+
+async def test_import_into_another_organizations_workflow_is_not_found(pair):
+    world, first, first_wf, second, second_wf = pair
+    async with _client() as c:
+        document = (
+            await c.get(f"{INTERNAL}/{first_wf}/export", headers=_internal(first.id))
+        ).json()
+        as_second = await c.post(
+            f"{INTERNAL}/{second_wf}/import",
+            json=document,
+            headers=_internal(second.id),
+        )
+        foreign = await c.post(
+            f"{INTERNAL}/{second_wf}/import",
+            json=document,
+            headers=_internal(first.id),
+        )
+    assert (as_second.status_code, foreign.status_code) == (404, 404)
+    statuses = await world.rows(
+        "SELECT status FROM workflow_definitions WHERE workflow_id = :w",
+        w=second_wf,
+    )
+    assert [r.status for r in statuses] == ["published"]
+    await _untouched(world, second_wf)

@@ -16,7 +16,16 @@ import os
 import secrets
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel
 
 from api.db.models import UserModel
@@ -124,6 +133,62 @@ async def export_version(
         raise _http(exc) from None
     except adm.ValidatorUnavailable:
         raise _unavailable() from None
+
+
+class ImportResponse(BaseModel):
+    definition_id: int
+    version_number: int
+    status: Literal["draft"] = "draft"
+    discarded_draft_id: int | None
+    #: Attached transfer config vs the live tool: field, current, imported
+    #: (value summaries). Applied only when the draft is published.
+    tool_diff: list[dict[str, str]]
+    #: Full-text unified diff of each prompt / spoken text vs the released one.
+    prompt_diff: list[dict[str, str]]
+    notice: str = ver.IMPORT_NOTICE
+
+
+@internal_router.post(
+    "/workflows/{workflow_id}/import", status_code=status.HTTP_201_CREATED
+)
+async def import_version(
+    workflow_id: int,
+    request: Request,
+    organization_id: FirstTenant,
+    discard_draft: Annotated[bool, Query()] = False,
+    expected_draft_id: Annotated[int | None, Query()] = None,
+    source: Annotated[Literal["import", "template"], Query()] = "import",
+    x_ccp_actor: Annotated[str | None, Header(alias=ver.ACTOR_HEADER)] = None,
+) -> ImportResponse:
+    """Import an export file (the raw body) as a draft (D5 steps 1–8).
+
+    ``source=template`` is ``workflow-version.sh load-template``: same checks,
+    the event says ``load_template``. 413 over the gateway caps; 422 for a
+    tampered or foreign file, forbidden keys, unmappable tools, host-bound
+    references; 409 when a draft exists and ``discard_draft`` does not name it.
+    """
+    try:
+        document = ver.parse_import(await request.body())
+        result = await ver.import_version(
+            workflow_id,
+            organization_id,
+            ver.cli_actor(x_ccp_actor),
+            document,
+            discard_draft=discard_draft,
+            expected_draft_id=expected_draft_id,
+            source=source,
+        )
+    except ver.VersionError as exc:
+        raise _http(exc) from None
+    except adm.ValidatorUnavailable:
+        raise _unavailable() from None
+    return ImportResponse(
+        definition_id=result.definition_id,
+        version_number=result.version_number,
+        discarded_draft_id=result.discarded_draft_id,
+        tool_diff=result.tool_diff,
+        prompt_diff=result.prompt_diff,
+    )
 
 
 @internal_router.get("/workflows/{workflow_id}/released")
