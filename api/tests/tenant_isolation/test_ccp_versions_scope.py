@@ -139,7 +139,7 @@ async def test_version_meta_of_another_organizations_workflow_is_not_found(pair)
 
 
 async def test_discard_of_another_organizations_draft_is_not_found(pair):
-    world, first, _first_wf, second, second_wf = pair
+    world, first, _first_wf, _second, second_wf = pair
     draft = await world.draft(second_wf, {"nodes": [], "edges": []})
     async with client_for(first.user_id, first.id) as c:
         response = await c.post(
@@ -152,3 +152,32 @@ async def test_discard_of_another_organizations_draft_is_not_found(pair):
     )
     assert row.status == "draft"
     await _untouched(world, second_wf)
+
+
+async def test_rollback_of_another_organizations_workflow_is_not_found(pair):
+    world, first, first_wf, second, second_wf = pair
+    second_v1 = (
+        await world.one(
+            "SELECT released_definition_id AS d FROM workflows WHERE id = :w",
+            w=second_wf,
+        )
+    ).d
+    await world.draft(second_wf, {"nodes": [], "edges": []})
+    async with client_for(first.user_id, first.id) as c:
+        foreign = await c.post(
+            f"/api/v1/ccp/workflows/{second_wf}/versions/{second_v1}/rollback"
+        )
+        foreign_target = await c.post(
+            f"/api/v1/ccp/workflows/{first_wf}/versions/{second_v1}/rollback"
+        )
+    assert (foreign.status_code, foreign_target.status_code) == (404, 404)
+    assert second.tools["transfer"] not in foreign_target.text
+    statuses = await world.rows(
+        "SELECT status FROM workflow_definitions WHERE workflow_id = :w ORDER BY id",
+        w=second_wf,
+    )
+    assert [r.status for r in statuses] == ["published", "draft"]
+    await _untouched(world, second_wf)
+    assert not await world.rows(
+        "SELECT 1 FROM ccp_version_events WHERE workflow_id = :w", w=first_wf
+    )

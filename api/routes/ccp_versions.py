@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, 
 from pydantic import BaseModel
 
 from api.db.models import UserModel
+from api.routes.workflow import _publish_validation, _validation_errors_http_exception
 from api.services.auth.depends import get_user
 from api.services.ccp import admission as adm
 from api.services.ccp import tenant_header as th
@@ -176,6 +177,59 @@ async def get_version_meta(
         transfer_tool_uuid=meta.transfer_tool_uuid,
         transfer_tool_workflow_count=meta.transfer_tool_workflow_count,
         versions=[VersionMetaItem(**vars(row)) for row in meta.versions],
+    )
+
+
+class RollbackResponse(BaseModel):
+    id: int
+    version_number: int
+    status: Literal["published"] = "published"
+    tools_restored: bool
+    #: Why the transfer tool kept its live value (no snapshot, tool replaced).
+    tools_not_restored_reason: str | None
+    overwritten_tool_fields: list[str]
+    discarded_draft_id: int | None
+
+
+@router.post("/{workflow_id}/versions/{definition_id}/rollback")
+async def rollback_version(
+    workflow_id: int,
+    definition_id: int,
+    user: Annotated[UserModel, Depends(get_user)],
+    expected_draft_id: Annotated[int | None, Query()] = None,
+    discard_draft: Annotated[bool, Query()] = False,
+    x_ccp_actor: Annotated[str | None, Header(alias=ver.ACTOR_HEADER)] = None,
+) -> RollbackResponse:
+    """Publish a new version with an earlier published version's graph (D3).
+
+    Settings stay the released version's; the managed transfer tool returns to
+    the target's snapshot when that tool is still the organization's single
+    active one (``tools_restored``). A draft is discarded only with
+    ``discard_draft=true`` and its id in ``expected_draft_id``.
+    """
+    try:
+        result = await ver.rollback(
+            workflow_id,
+            definition_id,
+            user.selected_organization_id,
+            ver.editor_actor(x_ccp_actor),
+            _publish_validation,
+            discard_draft=discard_draft,
+            expected_draft_id=expected_draft_id,
+        )
+    except ver.PublishValidationFailed as exc:
+        raise _validation_errors_http_exception(exc.errors) from None
+    except ver.VersionError as exc:
+        raise _http(exc) from None
+    except adm.ValidatorUnavailable:
+        raise _unavailable() from None
+    return RollbackResponse(
+        id=result.id,
+        version_number=result.version_number,
+        tools_restored=result.tools_restored,
+        tools_not_restored_reason=result.tools_reason,
+        overwritten_tool_fields=result.overwritten_tool_fields,
+        discarded_draft_id=result.discarded_draft_id,
     )
 
 

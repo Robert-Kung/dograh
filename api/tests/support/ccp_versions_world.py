@@ -215,6 +215,33 @@ class World:
             )
             await s.commit()
 
+    async def recording(self, org: Org, recording_id: str) -> int:
+        """An active recording of the organization; returns its primary key."""
+        async with self.maker() as s:
+            pk = (
+                await s.execute(
+                    text(
+                        "INSERT INTO workflow_recordings (recording_id,"
+                        " organization_id, transcript, storage_key, created_by,"
+                        " created_at, is_active) VALUES (:r, :o, '錄音', :k, :by,"
+                        " now(), true) RETURNING id"
+                    ),
+                    {
+                        "r": recording_id,
+                        "o": org.id,
+                        "k": f"recordings/{org.id}/{recording_id}.wav",
+                        "by": org.user_id,
+                    },
+                )
+            ).scalar_one()
+            await s.commit()
+        return pk
+
+    async def execute(self, sql: str, **params) -> None:
+        async with self.maker() as s:
+            await s.execute(text(sql), params)
+            await s.commit()
+
     async def rows(self, sql: str, **params) -> list:
         async with self.maker() as s:
             return list((await s.execute(text(sql), params)).all())

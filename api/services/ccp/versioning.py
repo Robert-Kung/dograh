@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import socket
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
@@ -632,6 +633,282 @@ async def discard_draft(
             raise NotFound("沒有草稿")
         await _discard_draft(session, workflow, draft, expected_draft_id, actor)
     return draft.id
+
+
+# ── host-bound references (recordings, documents) ───────────────────────────
+
+#: ``RECORDING_ID: <recording_id>`` inside a prompt (upstream
+#: ``workflow_recording_client.py`` rewrites exactly this pattern). A marker
+#: with no usable id yields an empty value, which never resolves.
+_PROMPT_RECORDING_RE = re.compile(r"RECORDING_ID:\s*([A-Za-z0-9_\-]*)")
+
+RECORDING_PK = "recording_pk"
+RECORDING_ID = "recording_id"
+DOCUMENT = "document"
+
+
+@dataclass(frozen=True)
+class HostRef:
+    """A reference only valid on the host that holds the material."""
+
+    where: str
+    kind: str  # RECORDING_PK | RECORDING_ID | DOCUMENT
+    value: str
+
+
+def _present(value: Any) -> bool:
+    return value not in (None, "", [], {})
+
+
+def host_refs(workflow_json: Any) -> list[HostRef]:
+    """Recordings and documents a graph points at (design D3, D5 step 5).
+
+    Node ``greeting_recording_id`` and ``document_uuids``, edge
+    ``transition_speech_recording_id``, and ``RECORDING_ID:`` in node prompts.
+    ``where`` names the node or edge (filtered) and the field.
+    """
+    ident = adm.load().checker.safe_ident
+    refs: list[HostRef] = []
+    graph = workflow_json if isinstance(workflow_json, dict) else {}
+    for node in graph.get("nodes") or []:
+        data = node.get("data") if isinstance(node, dict) else None
+        if not isinstance(data, dict):
+            continue
+        label = f"節點 {ident(str(node.get('id')))}"
+        value = data.get("greeting_recording_id")
+        if _present(value):
+            refs.append(
+                HostRef(f"{label} 的 greeting_recording_id", RECORDING_PK, str(value))
+            )
+        documents = data.get("document_uuids")
+        if _present(documents):
+            for document in documents if isinstance(documents, list) else [documents]:
+                refs.append(
+                    HostRef(f"{label} 的 document_uuids", DOCUMENT, str(document))
+                )
+        prompt = data.get("prompt")
+        if isinstance(prompt, str):
+            for match in _PROMPT_RECORDING_RE.finditer(prompt):
+                refs.append(
+                    HostRef(
+                        f"{label} 的 prompt（RECORDING_ID:）", RECORDING_ID, match[1]
+                    )
+                )
+    for edge in graph.get("edges") or []:
+        data = edge.get("data") if isinstance(edge, dict) else None
+        if not isinstance(data, dict):
+            continue
+        value = data.get("transition_speech_recording_id")
+        if _present(value):
+            refs.append(
+                HostRef(
+                    f"連線 {ident(str(edge.get('id')))} 的 transition_speech_recording_id",
+                    RECORDING_PK,
+                    str(value),
+                )
+            )
+    return refs
+
+
+def transfer_host_refs(config: Any) -> list[HostRef]:
+    value = config.get("audioRecordingId") if isinstance(config, dict) else None
+    if not _present(value):
+        return []
+    return [HostRef("轉接工具設定的 audioRecordingId", RECORDING_PK, str(value))]
+
+
+async def _missing_recordings(
+    session, organization_id: int, refs: list[HostRef]
+) -> list[str]:
+    """``where`` of every recording reference with no active recording of the
+    organization behind it (C4: a missing recording is a silent turn)."""
+    pks = {r.value for r in refs if r.kind == RECORDING_PK and r.value.isdigit()}
+    ids = {r.value for r in refs if r.kind == RECORDING_ID and r.value}
+    found_pks: set[str] = set()
+    found_ids: set[str] = set()
+    if pks:
+        rows = await session.execute(
+            text(
+                "SELECT id FROM workflow_recordings WHERE organization_id = :o"
+                " AND is_active AND id = ANY(:p)"
+            ),
+            {"o": organization_id, "p": sorted(int(p) for p in pks)},
+        )
+        found_pks = {str(r.id) for r in rows}
+    if ids:
+        rows = await session.execute(
+            text(
+                "SELECT recording_id FROM workflow_recordings WHERE organization_id"
+                " = :o AND is_active AND recording_id = ANY(:i)"
+            ),
+            {"o": organization_id, "i": sorted(ids)},
+        )
+        found_ids = {r.recording_id for r in rows}
+    found = {RECORDING_PK: found_pks, RECORDING_ID: found_ids}
+    missing = [
+        f"{ref.where} 指向的錄音不存在於本組織"
+        for ref in refs
+        if ref.kind in found and ref.value not in found[ref.kind]
+    ]
+    return list(dict.fromkeys(missing))
+
+
+async def _insert_definition(
+    session, workflow_id: int, workflow_json: Any, settings_from: int
+):
+    """A new draft row: ``workflow_json`` given; ``workflow_configurations`` and
+    ``template_context_variables`` copied from ``settings_from`` (the released
+    version — deployment-site settings never travel with a version)."""
+    return (
+        await session.execute(
+            text(
+                "INSERT INTO workflow_definitions (workflow_id, workflow_json,"
+                " workflow_configurations, template_context_variables, status,"
+                " version_number, is_current, created_at)"
+                " SELECT :w, CAST(:j AS json), s.workflow_configurations,"
+                " s.template_context_variables, 'draft',"
+                " (SELECT COALESCE(max(version_number), 0) + 1"
+                "  FROM workflow_definitions WHERE workflow_id = :w), false, now()"
+                " FROM workflow_definitions AS s WHERE s.id = :s"
+                " RETURNING id, version_number"
+            ),
+            {"w": workflow_id, "j": _dumps(workflow_json), "s": settings_from},
+        )
+    ).one()
+
+
+# ── D3 rollback ─────────────────────────────────────────────────────────────
+
+TOOLS_NO_SNAPSHOT = "目標版本沒有工具快照，轉接工具設定維持現值"
+TOOLS_REPLACED = (
+    "目標版本快照的轉接工具已不是本組織唯一啟用中的轉接工具，轉接工具設定維持現值"
+)
+
+
+@dataclass(frozen=True)
+class RollbackResult:
+    id: int
+    version_number: int
+    tools_restored: bool
+    tools_reason: str | None
+    overwritten_tool_fields: list[str]
+    discarded_draft_id: int | None
+
+
+async def rollback(
+    workflow_id: int,
+    definition_id: int,
+    organization_id: int,
+    actor: Actor,
+    validate_definition: DefinitionValidator,
+    *,
+    discard_draft: bool = False,
+    expected_draft_id: int | None = None,
+) -> RollbackResult:
+    """Publish a new version with ``definition_id``'s graph (design D3).
+
+    The target must belong to the workflow (404), have been published (422)
+    and not be the released version (409). A draft blocks the rollback unless
+    ``discard_draft`` names it (409). Settings come from the released version.
+    The tool is restored from the target's snapshot only when that snapshot's
+    tool is still the organization's single active transfer tool. One
+    transaction, the D1 lock order.
+    """
+    async with _Transaction() as session:
+        workflow = await _lock_workflow(session, workflow_id, organization_id)
+        target = await _definition(session, definition_id, workflow_id)
+        if target is None:
+            raise NotFound("版本不存在")
+        if target.published_at is None:
+            raise Invalid("只能回退到曾經發布的版本")
+        released = await _released(session, workflow)
+        if target.id == released.id:
+            raise Conflict("目標就是目前的已發布版")
+        draft = await _lock_draft(session, workflow_id)
+        if draft is not None:
+            if not discard_draft:
+                raise Conflict("存在未發布的草稿；須明確捨棄草稿才能回退")
+            await _discard_draft(session, workflow, draft, expected_draft_id, actor)
+
+        resolved = await _check_content(
+            session,
+            organization_id,
+            workflow_id,
+            target.workflow_json,
+            validate_definition,
+            top_level_whitelist=True,
+        )
+        snapshot = (
+            await session.execute(
+                text(
+                    "SELECT tool_uuid, config FROM ccp_version_tool_snapshots "
+                    "WHERE definition_id = :d"
+                ),
+                {"d": target.id},
+            )
+        ).one_or_none()
+        tool = None
+        restore: dict | None = None
+        reason: str | None = TOOLS_NO_SNAPSHOT
+        if snapshot is not None:
+            tools = await _transfer_tools(session, organization_id)
+            if len(tools) == 1 and tools[0].tool_uuid == snapshot.tool_uuid:
+                tool, reason = tools[0], None
+                try:
+                    restore = adm.transfer_speech_layer(
+                        _json(snapshot.config), strip_deployment=True
+                    )
+                except adm.AdmissionRejected as exc:
+                    raise Invalid(
+                        "目標版本的工具快照不過現行驗證", exc.problems
+                    ) from None
+            else:
+                reason = TOOLS_REPLACED
+        refs = host_refs(_json(target.workflow_json))
+        if restore is not None:
+            refs += transfer_host_refs(restore)
+        missing = await _missing_recordings(session, organization_id, refs)
+        if missing:
+            raise Invalid("目標版本引用的錄音已不存在", missing)
+
+        overwritten: list[str] = []
+        override: tuple[str, dict] | None = None
+        if tool is not None and restore is not None:
+            overwritten = await _write_tool_config(session, tool, restore)
+            override = (tool.tool_uuid, restore)
+
+        new = await _insert_definition(
+            session, workflow_id, _json(target.workflow_json), released.id
+        )
+        await _promote(session, workflow_id, new.id)
+        try:
+            await _snapshot_referenced_tool(
+                session,
+                organization_id,
+                new.id,
+                resolved,
+                "rollback",
+                config_override=override,
+            )
+        except adm.AdmissionRejected as exc:
+            raise Invalid("轉接工具現值不過驗證，無法寫快照", exc.problems) from None
+        await _insert_event(
+            session,
+            workflow_id=workflow_id,
+            action="rollback",
+            actor=actor,
+            from_definition_id=released.id,
+            to_definition_id=new.id,
+            overwritten=overwritten,
+        )
+    return RollbackResult(
+        id=new.id,
+        version_number=new.version_number,
+        tools_restored=restore is not None,
+        tools_reason=reason,
+        overwritten_tool_fields=overwritten,
+        discarded_draft_id=draft.id if draft is not None else None,
+    )
 
 
 # ── D2 backfill ─────────────────────────────────────────────────────────────
