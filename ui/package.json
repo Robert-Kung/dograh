@@ -17,7 +17,8 @@
     "test:ccp-ui-denied": "node scripts/ccp-ui-denied.test.mts",
     "test:node-edit-form": "node --import ./scripts/render-loader.mjs scripts/node-edit-form.test.tsx",
     "test:spec-seed": "node --import ./scripts/render-loader.mjs scripts/spec-seed.test.tsx",
-    "test:publish-result": "node --import ./scripts/render-loader.mjs scripts/publish-result.test.mts"
+    "test:publish-result": "node --import ./scripts/render-loader.mjs scripts/publish-result.test.mts",
+    "test:ccp-versioning": "node --import ./scripts/render-loader.mjs scripts/ccp-versioning.test.mts"
   },
   "dependencies": {
     "@dagrejs/dagre": "^1.1.4",

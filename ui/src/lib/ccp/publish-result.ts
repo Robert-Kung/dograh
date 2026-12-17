@@ -34,7 +34,7 @@ import { detailFromError } from '@/lib/apiError';
 
 import { ccpDenialFromError, plainText } from './denial';
 
-type ToastLike = Pick<typeof sonnerToast, 'success' | 'error'>;
+export type ToastLike = Pick<typeof sonnerToast, 'success' | 'error'>;
 
 export const MAX_ITEMS = 5;
 export const MAX_ITEM_LENGTH = 200;
@@ -152,8 +152,9 @@ function failureDescription(items: string[], extra: number): ReactNode {
     );
 }
 
-/** SDK 呼叫本身 throw（網路錯誤）也是失敗，不得漏成未處理的 rejection。 */
-async function settle(call: () => Promise<WriteResponse>): Promise<WriteResponse> {
+/** SDK 呼叫本身 throw（網路錯誤）也是失敗，不得漏成未處理的 rejection。
+ *  版本回退與捨棄（`versioning.ts`）沿用同一套。 */
+export async function settle(call: () => Promise<WriteResponse>): Promise<WriteResponse> {
     try {
         return await call();
     } catch (error) {
@@ -161,7 +162,7 @@ async function settle(call: () => Promise<WriteResponse>): Promise<WriteResponse
     }
 }
 
-function presentFailure(
+export function presentFailure(
     toast: ToastLike,
     outcome: Extract<WriteOutcome, { ok: false }>,
     title: string,
