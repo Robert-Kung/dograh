@@ -47,6 +47,7 @@ import {
     type TransferMessageType,
     type WeeklySchedule,
 } from "@/lib/ccp/transfer-call-config";
+import { TRANSFER_SAVE_NOTICE } from "@/lib/ccp/versioning";
 
 export interface TransferCallToolConfigProps {
     name: string;
@@ -385,6 +386,15 @@ export function TransferCallToolConfig({
                             : "需要調整時，請與您的專案窗口提出，由建置單位在部署層變更。"}
                     </p>
                 </div>
+
+                {/* g2-single-source-console D10：工具不走草稿，存檔處固定說明。 */}
+                <p
+                    role="note"
+                    className="pt-4 border-t text-sm text-amber-600"
+                    data-ccp-transfer-save-notice="true"
+                >
+                    {TRANSFER_SAVE_NOTICE}
+                </p>
             </CardContent>
         </Card>
     );
