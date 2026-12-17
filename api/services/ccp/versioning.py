@@ -1,0 +1,572 @@
+"""Single-version lifecycle of a workflow (g2-single-source-console D1–D5, D9, D10).
+
+Every operation that changes which version is published, or what the shared
+managed transfer tool holds, runs here in **one session, one transaction, with
+hand-written SQL** — never through upstream ``db_client`` methods that commit
+on their own (design D1). Lock order is fixed everywhere:
+
+1. the ``workflows`` row (``SELECT … FOR UPDATE``, organization-filtered);
+2. the draft row of that workflow;
+3. the transfer tool row(s) of the organization.
+
+The managed transfer tool is a per-organization singleton shared by every
+workflow, so two workflows writing it serialise on step 3 (r3 S6). A deadlock
+(40P01), a lost race on the one-published / one-draft unique indexes (23505)
+and the guard trigger (``CCP09``) all surface as :class:`Conflict` → 409.
+
+Content checks are the shared validator's (``admission``); this module adds no
+rule of its own beyond the lifecycle preconditions in the design.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from loguru import logger
+from pydantic import ValidationError
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+
+from api.db import db_client
+from api.schemas.tool import TransferCallConfig
+from api.services.ccp import admission as adm
+
+ACTOR_HEADER = "X-CCP-Actor"
+CHANNEL_EDITOR = "editor"
+CHANNEL_CLI = "cli"
+CHANNEL_DEPLOY = "deploy"
+ACTOR_MAX_LENGTH = 64
+
+#: Guard trigger SQLSTATE (migration c7f3a9d2e1b4).
+GUARD_SQLSTATE = "CCP09"
+_CONFLICT_SQLSTATES = {
+    "40P01": "並行操作衝突，請重試",
+    "40001": "並行操作衝突，請重試",
+    "23505": "同時有其他版本操作，請重新載入",
+    GUARD_SQLSTATE: "草稿已被發布或同時有人存檔，請重新載入",
+}
+
+#: Upstream draft save (``PUT /workflow/{id}``) racing a publish hits the guard
+#: trigger; two first saves racing hit the one-draft index (r3 H2). The answer
+#: is a fixed text — never the database error string.
+SAVE_CONFLICT_SQLSTATES = frozenset({GUARD_SQLSTATE, "23505"})
+SAVE_CONFLICT_MESSAGE = "草稿已被發布或同時有人存檔，請重新載入"
+
+
+# ── errors ──────────────────────────────────────────────────────────────────
+
+
+class VersionError(Exception):
+    """Base of every lifecycle refusal. ``status`` is the HTTP answer."""
+
+    status = 409
+
+    def __init__(self, message: str, problems: list[str] | None = None):
+        super().__init__(message)
+        self.message = message
+        self.problems = problems or []
+
+
+class NotFound(VersionError):
+    status = 404
+
+
+class NoDraft(VersionError):
+    """Publish with nothing to publish: upstream answers 400, kept as is."""
+
+    status = 400
+
+
+class Conflict(VersionError):
+    status = 409
+
+
+class Invalid(VersionError):
+    status = 422
+
+
+def error_detail(exc: VersionError) -> str | dict:
+    """Response ``detail``: the message, plus field-level problems when any."""
+    if exc.problems:
+        return {"message": exc.message, "problems": exc.problems}
+    return exc.message
+
+
+class PublishValidationFailed(Exception):
+    """Upstream's publish validation failed; ``errors`` keep upstream's shape."""
+
+    def __init__(self, errors: list):
+        super().__init__("publish validation failed")
+        self.errors = errors
+
+
+#: Upstream publish validation, injected by the route (routes/workflow.py
+#: ``_validate_workflow_definition``) so this module never imports routes.
+DefinitionValidator = Callable[[dict, int], Awaitable[list]]
+
+
+def sqlstate(exc: BaseException) -> str | None:
+    orig = getattr(exc, "orig", None)
+    return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+
+
+def conflict_from_db_error(exc: DBAPIError) -> Conflict | None:
+    """The 409 a database error stands for, or None (then it is a real error).
+
+    The message is fixed text: a database error string can quote row values.
+    """
+    message = _CONFLICT_SQLSTATES.get(sqlstate(exc) or "")
+    return Conflict(message) if message else None
+
+
+# ── actor ───────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Actor:
+    actor: str
+    channel: str
+
+
+#: A publish without ``X-CCP-Actor`` (bootstrap, smoke calling upstream
+#: publish directly) is the deployment, not an editor (r3 S10).
+SERVICE_ACTOR = Actor("service", CHANNEL_DEPLOY)
+
+
+def editor_actor(raw: str | None) -> Actor:
+    """``X-CCP-Actor`` (the gateway's queue account id) → the recorded actor."""
+    if raw is None:
+        return SERVICE_ACTOR
+    ident = adm.load().checker.safe_ident(raw.strip())
+    return Actor(f"editor:{ident}"[:ACTOR_MAX_LENGTH], CHANNEL_EDITOR)
+
+
+def cli_actor(raw: str | None) -> Actor:
+    """Actor sent by ``workflow-version.sh`` (``cli:<user>@<host>``), filtered."""
+    value = (raw or "").strip()
+    if value.startswith("cli:"):
+        value = value[4:]
+    user, _, host = value.partition("@")
+    checker = adm.load().checker
+    parts = [checker.safe_ident(user)] + ([checker.safe_ident(host)] if host else [])
+    return Actor(("cli:" + "@".join(parts))[:ACTOR_MAX_LENGTH], CHANNEL_CLI)
+
+
+def deploy_actor() -> Actor:
+    return SERVICE_ACTOR
+
+
+# ── small SQL helpers ───────────────────────────────────────────────────────
+
+
+def _json(value: Any) -> Any:
+    """``json`` columns read through ``text()`` may come back as a string."""
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+async def _lock_workflow(session, workflow_id: int, organization_id: int):
+    row = (
+        await session.execute(
+            text(
+                "SELECT id, name, released_definition_id FROM workflows "
+                "WHERE id = :w AND organization_id = :o FOR UPDATE"
+            ),
+            {"w": workflow_id, "o": organization_id},
+        )
+    ).one_or_none()
+    if row is None:
+        raise NotFound("工作流不存在")
+    return row
+
+
+async def _lock_draft(session, workflow_id: int):
+    row = (
+        await session.execute(
+            text(
+                "SELECT id, version_number, workflow_json FROM workflow_definitions "
+                "WHERE workflow_id = :w AND status = 'draft' FOR UPDATE"
+            ),
+            {"w": workflow_id},
+        )
+    ).one_or_none()
+    return row
+
+
+async def _definition(session, definition_id: int | None, workflow_id: int):
+    if definition_id is None:
+        return None
+    return (
+        await session.execute(
+            text(
+                "SELECT id, workflow_id, status, version_number, published_at, "
+                "workflow_json FROM workflow_definitions "
+                "WHERE id = :d AND workflow_id = :w"
+            ),
+            {"d": definition_id, "w": workflow_id},
+        )
+    ).one_or_none()
+
+
+async def _transfer_tools(
+    session, organization_id: int, uuids: list[str] | None = None
+) -> list:
+    """Active ``transfer_call`` tools of the organization, row-locked.
+
+    ``uuids`` narrows to the ones a version references.
+    """
+    sql = (
+        "SELECT id, tool_uuid, definition FROM tools WHERE organization_id = :o "
+        "AND category = 'transfer_call' AND status = 'active'"
+    )
+    params: dict[str, Any] = {"o": organization_id}
+    if uuids is not None:
+        if not uuids:
+            return []
+        sql += " AND tool_uuid = ANY(:u)"
+        params["u"] = list(uuids)
+    sql += " ORDER BY id FOR UPDATE"
+    return list((await session.execute(text(sql), params)).all())
+
+
+async def _managed_transfer_tool(session, organization_id: int):
+    """The organization's single active managed transfer tool, row-locked (r2 S12)."""
+    rows = await _transfer_tools(session, organization_id)
+    if len(rows) != 1:
+        raise Invalid(
+            "受管轉接工具不唯一",
+            [f"本組織須恰有一支啟用中的受管轉接工具（目前 {len(rows)} 支）"],
+        )
+    return rows[0]
+
+
+def _tool_config(row) -> dict:
+    definition = _json(row.definition) or {}
+    config = definition.get("config") if isinstance(definition, dict) else None
+    return dict(config) if isinstance(config, dict) else {}
+
+
+def _speech_layer_lenient(config: dict) -> dict:
+    """Speech layer for *comparison* only (overwritten fields, version-meta)."""
+    raw = {k: v for k, v in config.items() if k not in adm.DEPLOYMENT_KEYS}
+    try:
+        return TransferCallConfig.model_validate(raw).model_dump(
+            mode="json", exclude=set(adm.DEPLOYMENT_KEYS)
+        )
+    except ValidationError:
+        return raw
+
+
+def changed_fields(old: dict, new: dict) -> list[str]:
+    old_s, new_s = _speech_layer_lenient(old), _speech_layer_lenient(new)
+    return sorted(k for k in set(old_s) | set(new_s) if old_s.get(k) != new_s.get(k))
+
+
+async def _write_tool_config(session, row, speech_layer: dict) -> list[str]:
+    """Write a validated speech layer into the tool; deployment keys → null (r3 H1).
+
+    Returns the speech-layer fields whose value changed.
+    """
+    before = _tool_config(row)
+    config = {**speech_layer, **{key: None for key in adm.DEPLOYMENT_KEYS}}
+    definition = _json(row.definition)
+    definition = dict(definition) if isinstance(definition, dict) else {}
+    definition["config"] = config
+    await session.execute(
+        text(
+            "UPDATE tools SET definition = CAST(:d AS json), updated_at = now() "
+            "WHERE id = :id"
+        ),
+        {"d": _dumps(definition), "id": row.id},
+    )
+    return changed_fields(before, config)
+
+
+async def _insert_snapshot(
+    session, definition_id: int, tool_uuid: str, config: dict, origin: str
+) -> None:
+    await session.execute(
+        text(
+            "INSERT INTO ccp_version_tool_snapshots "
+            "(definition_id, tool_uuid, config, origin) "
+            "VALUES (:d, :t, CAST(:c AS jsonb), :o)"
+        ),
+        {"d": definition_id, "t": tool_uuid, "c": _dumps(config), "o": origin},
+    )
+
+
+async def _insert_event(
+    session,
+    *,
+    workflow_id: int,
+    action: str,
+    actor: Actor,
+    from_definition_id: int | None = None,
+    to_definition_id: int | None = None,
+    overwritten: list[str] | None = None,
+    source_sha256: str | None = None,
+) -> None:
+    await session.execute(
+        text(
+            "INSERT INTO ccp_version_events (workflow_id, action, from_definition_id,"
+            " to_definition_id, actor, actor_channel, overwritten_tool_fields,"
+            " source_sha256) VALUES (:w, :a, :f, :t, :actor, :ch,"
+            " CAST(:o AS jsonb), :sha)"
+        ),
+        {
+            "w": workflow_id,
+            "a": action,
+            "f": from_definition_id,
+            "t": to_definition_id,
+            "actor": actor.actor[:ACTOR_MAX_LENGTH],
+            "ch": actor.channel,
+            "o": _dumps(sorted(overwritten or [])),
+            "sha": source_sha256,
+        },
+    )
+
+
+async def _snapshot_referenced_tool(
+    session,
+    organization_id: int,
+    definition_id: int,
+    resolved: dict[str, str],
+    origin: str,
+    *,
+    config_override: tuple[str, dict] | None = None,
+) -> str | None:
+    """Snapshot the managed transfer tool the new version references.
+
+    Only the speech layer, validated (``TransferCallConfig`` + ``shape="tool"``).
+    ``config_override`` = (tool_uuid, value just written in this transaction).
+    A version referencing no active transfer tool, or two, gets no snapshot —
+    the drift check reports both; the publish itself is not refused for it.
+    """
+    referenced = sorted(u for u, c in resolved.items() if c == "transfer_call")
+    rows = await _transfer_tools(session, organization_id, referenced)
+    if len(rows) != 1:
+        if referenced:
+            logger.warning(
+                "ccp versioning: version {} references {} active transfer tools; "
+                "no tool snapshot written",
+                definition_id,
+                len(rows),
+            )
+        return None
+    row = rows[0]
+    if config_override is not None and config_override[0] == row.tool_uuid:
+        config = config_override[1]
+    else:
+        config = _tool_config(row)
+    clean = adm.transfer_speech_layer(config, strip_deployment=True)
+    await _insert_snapshot(session, definition_id, row.tool_uuid, clean, origin)
+    return row.tool_uuid
+
+
+async def _sync_workflow_columns(session, workflow_id: int, definition_id: int):
+    """workflows' three legacy columns ← the definition (upstream
+    ``workflow_client.py:189-196``; the call pipeline and capacity gate read
+    them, r2 G3)."""
+    await session.execute(
+        text(
+            "UPDATE workflows AS w SET workflow_definition = d.workflow_json,"
+            " workflow_configurations = d.workflow_configurations,"
+            " template_context_variables = d.template_context_variables "
+            "FROM workflow_definitions AS d WHERE d.id = :d AND w.id = :w"
+        ),
+        {"d": definition_id, "w": workflow_id},
+    )
+
+
+async def _promote(session, workflow_id: int, definition_id: int) -> None:
+    """Upstream ``publish_workflow_draft``'s state transition, on locked rows."""
+    await session.execute(
+        text(
+            "UPDATE workflow_definitions SET status = 'archived', is_current = false "
+            "WHERE workflow_id = :w AND status = 'published'"
+        ),
+        {"w": workflow_id},
+    )
+    await session.execute(
+        text(
+            "UPDATE workflow_definitions SET status = 'published',"
+            " published_at = now(), is_current = true WHERE id = :d"
+        ),
+        {"d": definition_id},
+    )
+    await session.execute(
+        text("UPDATE workflows SET released_definition_id = :d WHERE id = :w"),
+        {"d": definition_id, "w": workflow_id},
+    )
+    await _sync_workflow_columns(session, workflow_id, definition_id)
+
+
+async def _check_content(
+    session,
+    organization_id: int,
+    workflow_id: int,
+    workflow_json: Any,
+    validate_definition: DefinitionValidator,
+    *,
+    top_level_whitelist: bool,
+) -> dict[str, str]:
+    """Upstream publish validation, then the shared validator (D6)."""
+    errors = await validate_definition(_json(workflow_json), workflow_id)
+    if errors:
+        raise PublishValidationFailed(errors)
+    try:
+        return await adm.check_workflow(
+            organization_id,
+            _json(workflow_json),
+            session=session,
+            top_level_whitelist=top_level_whitelist,
+        )
+    except adm.AdmissionRejected as exc:
+        raise Invalid("內容不過現行驗證", exc.problems) from None
+
+
+def _attached_speech_layer(config: Any) -> dict:
+    try:
+        return adm.transfer_speech_layer(_json(config), strip_deployment=False)
+    except adm.AdmissionRejected as exc:
+        raise Invalid("附帶的轉接工具設定不過驗證", exc.problems) from None
+
+
+class _Transaction:
+    """``async with`` one session; commit on success, roll back otherwise, and
+    turn lock / race / guard errors into :class:`Conflict`."""
+
+    def __init__(self):
+        self._cm = db_client.async_session()
+        self.session = None
+
+    async def __aenter__(self):
+        self.session = await self._cm.__aenter__()
+        return self.session
+
+    async def __aexit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                try:
+                    await self.session.commit()
+                except DBAPIError as err:
+                    await self.session.rollback()
+                    conflict = conflict_from_db_error(err)
+                    if conflict is not None:
+                        raise conflict from None
+                    raise
+            else:
+                await self.session.rollback()
+                if isinstance(exc, DBAPIError):
+                    conflict = conflict_from_db_error(exc)
+                    if conflict is not None:
+                        raise conflict from None
+        finally:
+            await self._cm.__aexit__(None, None, None)
+        return False
+
+
+# ── D1 publish ──────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    id: int
+    version_number: int | None
+    status: str
+    published_at: datetime | None
+    snapshot_tool_uuid: str | None
+    overwritten_tool_fields: list[str]
+
+
+async def publish_draft(
+    workflow_id: int,
+    organization_id: int,
+    actor: Actor,
+    validate_definition: DefinitionValidator,
+    expected_draft_id: int | None = None,
+) -> PublishResult:
+    """Promote the draft: validate under the row locks, apply the attached tool
+    config, snapshot, record — one transaction (design D1 steps 1–6)."""
+    async with _Transaction() as session:
+        workflow = await _lock_workflow(session, workflow_id, organization_id)
+        draft = await _lock_draft(session, workflow_id)
+        if draft is None:
+            raise NoDraft("No draft to publish")
+        if expected_draft_id is not None and draft.id != expected_draft_id:
+            raise Conflict("草稿已變更，請重新載入")
+
+        resolved = await _check_content(
+            session,
+            organization_id,
+            workflow_id,
+            draft.workflow_json,
+            validate_definition,
+            top_level_whitelist=False,
+        )
+
+        overwritten: list[str] = []
+        override: tuple[str, dict] | None = None
+        attached = (
+            await session.execute(
+                text(
+                    "SELECT config FROM ccp_draft_tool_configs WHERE definition_id = :d"
+                ),
+                {"d": draft.id},
+            )
+        ).one_or_none()
+        if attached is not None:
+            clean = _attached_speech_layer(attached.config)
+            tool = await _managed_transfer_tool(session, organization_id)
+            overwritten = await _write_tool_config(session, tool, clean)
+            override = (tool.tool_uuid, clean)
+            await session.execute(
+                text("DELETE FROM ccp_draft_tool_configs WHERE definition_id = :d"),
+                {"d": draft.id},
+            )
+
+        await _promote(session, workflow_id, draft.id)
+        try:
+            snapshot_tool = await _snapshot_referenced_tool(
+                session,
+                organization_id,
+                draft.id,
+                resolved,
+                "publish",
+                config_override=override,
+            )
+        except adm.AdmissionRejected as exc:
+            raise Invalid("轉接工具現值不過驗證，無法寫快照", exc.problems) from None
+        await _insert_event(
+            session,
+            workflow_id=workflow_id,
+            action="publish",
+            actor=actor,
+            from_definition_id=workflow.released_definition_id,
+            to_definition_id=draft.id,
+            overwritten=overwritten,
+        )
+        published = (
+            await session.execute(
+                text(
+                    "SELECT id, version_number, status, published_at "
+                    "FROM workflow_definitions WHERE id = :d"
+                ),
+                {"d": draft.id},
+            )
+        ).one()
+    return PublishResult(
+        id=published.id,
+        version_number=published.version_number,
+        status=published.status,
+        published_at=published.published_at,
+        snapshot_tool_uuid=snapshot_tool,
+        overwritten_tool_fields=overwritten,
+    )

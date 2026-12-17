@@ -3,11 +3,12 @@ import uuid
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from httpx import HTTPStatusError
 from loguru import logger
 from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy.exc import DBAPIError
 
 from api.constants import DEPLOYMENT_MODE
 from api.db import db_client
@@ -19,6 +20,8 @@ from api.schemas.ai_model_configuration import OrganizationAIModelConfigurationV
 from api.schemas.workflow import WorkflowRunResponseSchema
 from api.sdk_expose import sdk_expose
 from api.services.auth.depends import get_user
+from api.services.ccp import admission as ccp_admission
+from api.services.ccp import versioning as ccp_versioning
 from api.services.configuration.ai_model_configuration import (
     WORKFLOW_MODEL_CONFIGURATION_V2_OVERRIDE_KEY,
     check_for_masked_keys_in_ai_model_configuration_v2,
@@ -202,6 +205,12 @@ async def _validate_workflow_definition(
                 )
 
     return errors
+
+
+async def _publish_validation(definition: Optional[dict], workflow_id: int):
+    return await _validate_workflow_definition(
+        definition, exclude_workflow_id=workflow_id, publishing=True
+    )
 
 
 def _validation_errors_http_exception(
@@ -808,6 +817,8 @@ async def get_workflow_versions(
 async def publish_workflow(
     workflow_id: int,
     user: UserModel = Depends(get_user),
+    expected_draft_id: int | None = Query(None),
+    x_ccp_actor: str | None = Header(None, alias=ccp_versioning.ACTOR_HEADER),
 ):
     """Publish the current draft version of a workflow.
 
@@ -823,20 +834,22 @@ async def publish_workflow(
             status_code=404, detail=f"Workflow with id {workflow_id} not found"
         )
 
-    draft = await db_client.get_draft_version(workflow_id)
-    if draft is None:
-        raise HTTPException(status_code=400, detail="No draft to publish")
-
-    errors = await _validate_workflow_definition(
-        draft.workflow_json, exclude_workflow_id=workflow_id, publishing=True
-    )
-    if errors:
-        raise _validation_errors_http_exception(errors)
-
+    # ccp g2 D1: validate, publish, apply the attached tool config and snapshot
+    # under row locks in one transaction (api/services/ccp/versioning.py).
     try:
-        published = await db_client.publish_workflow_draft(workflow_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        published = await ccp_versioning.publish_draft(
+            workflow_id,
+            user.selected_organization_id,
+            ccp_versioning.editor_actor(x_ccp_actor),
+            _publish_validation,
+            expected_draft_id=expected_draft_id,
+        )
+    except ccp_versioning.PublishValidationFailed as e:
+        raise _validation_errors_http_exception(e.errors)
+    except ccp_versioning.VersionError as e:
+        raise HTTPException(e.status, detail=ccp_versioning.error_detail(e))
+    except ccp_admission.ValidatorUnavailable:
+        raise HTTPException(503, detail="shared validator unavailable")
 
     capture_event(
         distinct_id=str(user.provider_id),
@@ -1323,6 +1336,10 @@ async def update_workflow(
         raise
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except DBAPIError as e:  # ccp g2 r3 H2: guard trigger / one-draft index
+        if ccp_versioning.sqlstate(e) not in ccp_versioning.SAVE_CONFLICT_SQLSTATES:
+            raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(409, detail=ccp_versioning.SAVE_CONFLICT_MESSAGE)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

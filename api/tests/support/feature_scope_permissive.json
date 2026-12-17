@@ -10,9 +10,25 @@
     "",
     "Tests that exercise the enabled-set filter MUST point PLATFORM_FEATURE_SCOPE",
     "at feature_scope_delivered_shape.json (or their own) instead of relying on",
-    "this one."
+    "this one.",
+    "",
+    "The node-type and field_rules keys make it loadable by the shared validator",
+    "too (deploy/bin/feature_scope_check.py, g2-single-source-console D6): the",
+    "upstream publish route validates through it, and the pre-existing publish",
+    "tests keep testing upstream behaviour under no platform rule. Every list is",
+    "empty, every upstream node type allowed."
   ],
   "version": 0,
+  "allowed_node_types": [
+    "startCall",
+    "agentNode",
+    "endCall",
+    "globalNode",
+    "trigger",
+    "webhook",
+    "qa"
+  ],
+  "blocked_node_types": [],
   "allowed_tool_types": [
     "transfer_call",
     "end_call",
@@ -22,5 +38,17 @@
     "native",
     "integration"
   ],
-  "blocked_tool_types": []
+  "blocked_tool_types": [],
+  "field_rules": {
+    "forbidden_keys": [],
+    "constrained_values": {},
+    "required_explicit_keys": [],
+    "required_keys": [],
+    "required_keys_when_tool_type": "",
+    "credential_key_names": [],
+    "credential_key_reference_suffixes": [],
+    "masked_value_sentinels": [],
+    "credential_rule_exemptions": [],
+    "audit_digest_keys": []
+  }
 }

@@ -369,8 +369,11 @@ async def test_upgrade_with_two_published_rows_fails_with_guidance(monkeypatch):
 #:     fails with the guard on non-draft rows (residual).
 #:   services/configuration/ai_model_configuration.py — workflow_configurations only.
 #:   alembic/versions/d688d0da1123…, 3cd3155084a2… — historical, run before the guard.
+#:   services/ccp/versioning.py — ccp publish/rollback state transition: status,
+#:     is_current and published_at only (archive the published row, promote one).
 ALLOWED = {
     "db/workflow_client.py": 6,
+    "services/ccp/versioning.py": 2,
     "db/workflow_recording_client.py": 1,
     "services/configuration/ai_model_configuration.py": 1,
     "alembic/versions/d688d0da1123_backfill_workflow_definition_versioning.py": 3,
