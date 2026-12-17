@@ -577,6 +577,63 @@ async def publish_draft(
     )
 
 
+# ── D4 discard ──────────────────────────────────────────────────────────────
+
+
+async def _discard_draft(
+    session, workflow, draft, expected_draft_id: int | None, actor: Actor
+) -> None:
+    """Discard the locked ``draft`` of the locked ``workflow`` (design D4).
+
+    The one discard path: the discard route, and ``discard_draft`` on rollback
+    (D3) and import (D5). The row is marked ``discarded``, never deleted — a
+    text-chat run may point at it (``workflow_runs.definition_id`` is a NO
+    ACTION foreign key). The attached tool config goes, the workflows table's
+    three columns return to the released version, and an event is written.
+    """
+    if expected_draft_id is None or draft.id != expected_draft_id:
+        raise Conflict("草稿已變更，請重新載入")
+    marked = await session.execute(
+        text(
+            "UPDATE workflow_definitions SET status = 'discarded' "
+            "WHERE id = :d AND status = 'draft'"
+        ),
+        {"d": draft.id},
+    )
+    if marked.rowcount != 1:
+        raise Conflict("草稿已變更，請重新載入")
+    await session.execute(
+        text("DELETE FROM ccp_draft_tool_configs WHERE definition_id = :d"),
+        {"d": draft.id},
+    )
+    if workflow.released_definition_id is not None:
+        await _sync_workflow_columns(
+            session, workflow.id, workflow.released_definition_id
+        )
+    await _insert_event(
+        session,
+        workflow_id=workflow.id,
+        action="discard",
+        actor=actor,
+        from_definition_id=draft.id,
+        to_definition_id=workflow.released_definition_id,
+    )
+
+
+async def discard_draft(
+    workflow_id: int, organization_id: int, actor: Actor, expected_draft_id: int
+) -> int:
+    """``POST /ccp/workflows/{id}/draft/discard``: 404 without a draft, 409 when
+    the draft is not ``expected_draft_id``. Returns the discarded draft's id."""
+    async with _Transaction() as session:
+        workflow = await _lock_workflow(session, workflow_id, organization_id)
+        draft = await _lock_draft(session, workflow_id)
+        if draft is None:
+            raise NotFound("沒有草稿")
+        await _discard_draft(session, workflow, draft, expected_draft_id, actor)
+    return draft.id
+
+
 # ── D2 backfill ─────────────────────────────────────────────────────────────
 
 

@@ -5,6 +5,11 @@ attached to a draft, version events), one-published / one-draft partial unique
 indexes on ``workflow_definitions``, and a trigger that refuses rewriting the
 script content of a non-draft version.
 
+A discarded draft is not deleted (``workflow_runs.definition_id`` is a NO ACTION
+foreign key: a draft used in a text-chat test cannot be deleted); it becomes
+``status = 'discarded'``. The trigger lets only a draft become discarded, and a
+discarded row keeps that status and its content (design D4).
+
 The trigger guards ``workflow_json`` and ``template_context_variables`` only.
 ``workflow_configurations`` is deployment-site configuration, and upstream's
 model-configuration v2 migration rewrites it in place on every deploy
@@ -49,6 +54,11 @@ BEGIN
     IF OLD.status IS DISTINCT FROM 'draft' THEN
         IF NEW.status = 'draft' THEN
             RAISE EXCEPTION 'ccp: a non-draft workflow definition cannot return to draft'
+                USING ERRCODE = '{GUARD_SQLSTATE}';
+        END IF;
+        IF NEW.status IS DISTINCT FROM OLD.status
+           AND (NEW.status = 'discarded' OR OLD.status = 'discarded') THEN
+            RAISE EXCEPTION 'ccp: only a draft can be discarded, and a discarded workflow definition stays discarded'
                 USING ERRCODE = '{GUARD_SQLSTATE}';
         END IF;
         IF NEW.workflow_json::jsonb IS DISTINCT FROM OLD.workflow_json::jsonb

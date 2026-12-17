@@ -177,3 +177,28 @@ async def get_version_meta(
         transfer_tool_workflow_count=meta.transfer_tool_workflow_count,
         versions=[VersionMetaItem(**vars(row)) for row in meta.versions],
     )
+
+
+@router.post("/{workflow_id}/draft/discard", status_code=status.HTTP_204_NO_CONTENT)
+async def discard_draft(
+    workflow_id: int,
+    user: Annotated[UserModel, Depends(get_user)],
+    expected_draft_id: Annotated[int, Query()],
+    x_ccp_actor: Annotated[str | None, Header(alias=ver.ACTOR_HEADER)] = None,
+) -> Response:
+    """Mark the draft ``discarded`` (never deleted: a text-chat run may point
+    at it), drop its attached tool config, restore the workflows table's three
+    columns to the released version (D4). 404 without a draft; 409 when the
+    draft is not ``expected_draft_id``. Irreversible."""
+    try:
+        await ver.discard_draft(
+            workflow_id,
+            user.selected_organization_id,
+            ver.editor_actor(x_ccp_actor),
+            expected_draft_id,
+        )
+    except ver.VersionError as exc:
+        raise _http(exc) from None
+    except adm.ValidatorUnavailable:
+        raise _unavailable() from None
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -161,3 +161,171 @@ async def test_version_meta_of_unknown_workflow_is_404(world):
     async with client_for(org.user_id, org.id) as c:
         response = await c.get(f"{BASE}/987654321/version-meta")
     assert response.status_code == 404
+
+
+# ── 2.4 discard (D4) ───────────────────────────────────────────────────────
+
+
+async def _workflow_columns(world, wf):
+    return await world.one(
+        "SELECT workflow_definition::jsonb AS j,"
+        " workflow_configurations::jsonb AS c,"
+        " template_context_variables::jsonb AS tcv FROM workflows WHERE id = :w",
+        w=wf,
+    )
+
+
+async def _definition_columns(world, definition_id):
+    return await world.one(
+        "SELECT workflow_json::jsonb AS j, workflow_configurations::jsonb AS c,"
+        " template_context_variables::jsonb AS tcv FROM workflow_definitions"
+        " WHERE id = :d",
+        d=definition_id,
+    )
+
+
+async def _released_id(world, wf) -> int:
+    return (
+        await world.one(
+            "SELECT released_definition_id AS d FROM workflows WHERE id = :w", w=wf
+        )
+    ).d
+
+
+async def test_discard_marks_the_draft_and_restores_the_released_columns(
+    world, history
+):
+    org, wf, draft = history
+    transfer = org.tools["transfer"]
+    released = await _released_id(world, wf)
+    await world.attach(draft, {**DB_TRANSFER_CONFIG, "customMessage": "附帶的話術"})
+    await world.draft(
+        wf,
+        reception(transfer, org.tools["kb"], prompt="v3 改"),
+        template_context_variables={"company": "草稿值"},
+    )
+    tool_before = await world.tool_config(transfer)
+    assert (await _workflow_columns(world, wf)).tcv == {"company": "草稿值"}
+
+    async with client_for(org.user_id, org.id) as c:
+        response = await c.post(
+            f"{BASE}/{wf}/draft/discard",
+            params={"expected_draft_id": draft},
+            headers={"X-CCP-Actor": "42"},
+        )
+
+    assert response.status_code == 204, response.text
+    row = await world.one(
+        "SELECT status FROM workflow_definitions WHERE id = :d", d=draft
+    )
+    assert row.status == "discarded"
+    assert not await world.rows(
+        "SELECT 1 FROM ccp_draft_tool_configs WHERE definition_id = :d", d=draft
+    )
+    assert await world.tool_config(transfer) == tool_before
+    assert await _released_id(world, wf) == released
+    published = await world.one(
+        "SELECT status FROM workflow_definitions WHERE id = :d", d=released
+    )
+    assert published.status == "published"
+    assert tuple(await _workflow_columns(world, wf)) == tuple(
+        await _definition_columns(world, released)
+    )
+    events = await world.rows(
+        "SELECT action, actor, actor_channel, from_definition_id, to_definition_id"
+        " FROM ccp_version_events WHERE workflow_id = :w AND action = 'discard'",
+        w=wf,
+    )
+    assert [tuple(e) for e in events] == [
+        ("discard", "editor:42", "editor", draft, released)
+    ]
+
+
+async def test_discard_a_draft_used_in_text_chat_keeps_the_run_pointer(world, history):
+    org, wf, draft = history
+    run = await db_client.create_workflow_run(
+        name="試問",
+        workflow_id=wf,
+        mode="textchat",
+        user_id=org.user_id,
+        use_draft=True,
+        organization_id=org.id,
+    )
+    assert run.definition_id == draft
+
+    async with client_for(org.user_id, org.id) as c:
+        response = await c.post(
+            f"{BASE}/{wf}/draft/discard", params={"expected_draft_id": draft}
+        )
+
+    assert response.status_code == 204, response.text
+    pointer = await world.one(
+        "SELECT r.definition_id AS d, d.status AS s FROM workflow_runs AS r"
+        " JOIN workflow_definitions AS d ON d.id = r.definition_id WHERE r.id = :r",
+        r=run.id,
+    )
+    assert (pointer.d, pointer.s) == (draft, "discarded")
+
+
+async def test_after_discard_a_new_draft_gets_a_new_number_and_lists_hide_it(
+    world, history
+):
+    org, wf, draft = history
+    async with client_for(org.user_id, org.id) as c:
+        discarded = await c.post(
+            f"{BASE}/{wf}/draft/discard", params={"expected_draft_id": draft}
+        )
+        assert discarded.status_code == 204, discarded.text
+        new_draft = await world.draft(
+            wf, reception(org.tools["transfer"], org.tools["kb"], prompt="v4")
+        )
+        versions = await c.get(f"/api/v1/workflow/{wf}/versions")
+        meta = await c.get(f"{BASE}/{wf}/version-meta")
+
+    numbers = await world.rows(
+        "SELECT id, version_number, status FROM workflow_definitions"
+        " WHERE workflow_id = :w ORDER BY version_number",
+        w=wf,
+    )
+    assert [(r.version_number, r.status) for r in numbers] == [
+        (1, "archived"),
+        (2, "published"),
+        (3, "discarded"),
+        (4, "draft"),
+    ]
+    assert versions.json()[0]["id"] == new_draft
+    assert draft not in [v["id"] for v in versions.json()]
+    assert meta.json()["draft_id"] == new_draft
+    assert draft not in [v["definition_id"] for v in meta.json()["versions"]]
+
+
+async def test_discard_without_a_draft_is_404(world):
+    org = await world.org()
+    wf = await world.workflow(org)
+    released = await _released_id(world, wf)
+    async with client_for(org.user_id, org.id) as c:
+        response = await c.post(
+            f"{BASE}/{wf}/draft/discard", params={"expected_draft_id": released}
+        )
+    assert response.status_code == 404
+    assert not await world.rows(
+        "SELECT 1 FROM ccp_version_events WHERE workflow_id = :w", w=wf
+    )
+
+
+async def test_discard_of_another_draft_id_is_409_and_changes_nothing(world, history):
+    org, wf, draft = history
+    await world.attach(draft, dict(DB_TRANSFER_CONFIG))
+    released = await _released_id(world, wf)
+    async with client_for(org.user_id, org.id) as c:
+        response = await c.post(
+            f"{BASE}/{wf}/draft/discard", params={"expected_draft_id": released}
+        )
+    assert response.status_code == 409
+    row = await world.one(
+        "SELECT status FROM workflow_definitions WHERE id = :d", d=draft
+    )
+    assert row.status == "draft"
+    assert await world.rows(
+        "SELECT 1 FROM ccp_draft_tool_configs WHERE definition_id = :d", d=draft
+    )

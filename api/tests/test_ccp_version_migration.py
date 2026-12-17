@@ -1,8 +1,9 @@
 """g2-single-source-console task 1.2: migration c7f3a9d2e1b4 (design D1〈資料層保證〉, D2).
 
 - duplicate pre-check fails the upgrade loudly (separate scratch database);
-- the guard trigger refuses rewriting a non-draft version's script content and
-  refuses turning it back into a draft, but lets status-only archiving and
+- the guard trigger refuses rewriting a non-draft version's script content,
+  refuses turning it back into a draft, lets only a draft become discarded and
+  keeps a discarded row discarded, but lets status-only archiving and
   ``workflow_configurations`` rewrites (upstream model-configuration v2
   migration) through;
 - mechanical scan: every UPDATE of ``workflow_definitions`` in ``api`` and
@@ -152,6 +153,77 @@ class TestGuardTrigger:
                 "CAST(:j AS json) WHERE id=:i"
             ),
             {"j": '{"nodes": [], "edges": []}', "i": draft.id},
+        )
+
+    async def test_published_to_discarded_is_refused(self, published, async_session):
+        _wf, def_id, _ = published
+        await _expect_guard(
+            async_session,
+            "UPDATE workflow_definitions SET status='discarded' WHERE id=:i",
+            {"i": def_id},
+        )
+
+    async def test_archived_to_discarded_is_refused(self, published, async_session):
+        _wf, def_id, _ = published
+        await async_session.execute(
+            text("UPDATE workflow_definitions SET status='archived' WHERE id=:i"),
+            {"i": def_id},
+        )
+        await _expect_guard(
+            async_session,
+            "UPDATE workflow_definitions SET status='discarded' WHERE id=:i",
+            {"i": def_id},
+        )
+
+    async def _discarded(self, wf, db_session, async_session) -> int:
+        draft = await db_session.save_workflow_draft(wf.id, workflow_definition=GRAPH)
+        await async_session.execute(
+            text("UPDATE workflow_definitions SET status='discarded' WHERE id=:i"),
+            {"i": draft.id},
+        )
+        status = (
+            await async_session.execute(
+                text("SELECT status FROM workflow_definitions WHERE id=:i"),
+                {"i": draft.id},
+            )
+        ).scalar_one()
+        assert status == "discarded"
+        return draft.id
+
+    async def test_draft_to_discarded_passes(
+        self, published, db_session, async_session
+    ):
+        wf, _def_id, _ = published
+        await self._discarded(wf, db_session, async_session)
+
+    @pytest.mark.parametrize("target", ["draft", "published", "archived"])
+    async def test_discarded_stays_discarded(
+        self, published, db_session, async_session, target
+    ):
+        wf, def_id, _ = published
+        discarded = await self._discarded(wf, db_session, async_session)
+        if target == "published":
+            # Free the one-published index so only the guard can refuse.
+            await async_session.execute(
+                text("UPDATE workflow_definitions SET status='archived' WHERE id=:i"),
+                {"i": def_id},
+            )
+        await _expect_guard(
+            async_session,
+            "UPDATE workflow_definitions SET status=:s WHERE id=:i",
+            {"s": target, "i": discarded},
+        )
+
+    async def test_discarded_content_is_immutable(
+        self, published, db_session, async_session
+    ):
+        wf, _def_id, _ = published
+        discarded = await self._discarded(wf, db_session, async_session)
+        await _expect_guard(
+            async_session,
+            "UPDATE workflow_definitions SET workflow_json="
+            "CAST(:j AS json) WHERE id=:i",
+            {"j": '{"nodes": [], "edges": []}', "i": discarded},
         )
 
     async def test_reviewed_rewrite_bypass(self, published, async_session):
@@ -370,10 +442,11 @@ async def test_upgrade_with_two_published_rows_fails_with_guidance(monkeypatch):
 #:   services/configuration/ai_model_configuration.py — workflow_configurations only.
 #:   alembic/versions/d688d0da1123…, 3cd3155084a2… — historical, run before the guard.
 #:   services/ccp/versioning.py — ccp publish/rollback state transition: status,
-#:     is_current and published_at only (archive the published row, promote one).
+#:     is_current and published_at only (archive the published row, promote one);
+#:     discard: status only, draft → discarded (design D4).
 ALLOWED = {
     "db/workflow_client.py": 6,
-    "services/ccp/versioning.py": 2,
+    "services/ccp/versioning.py": 3,
     "db/workflow_recording_client.py": 1,
     "services/configuration/ai_model_configuration.py": 1,
     "alembic/versions/d688d0da1123_backfill_workflow_definition_versioning.py": 3,

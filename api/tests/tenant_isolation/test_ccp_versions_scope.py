@@ -136,3 +136,19 @@ async def test_version_meta_of_another_organizations_workflow_is_not_found(pair)
         response = await c.get(f"/api/v1/ccp/workflows/{second_wf}/version-meta")
     assert response.status_code == 404
     assert second.tools["transfer"] not in response.text
+
+
+async def test_discard_of_another_organizations_draft_is_not_found(pair):
+    world, first, _first_wf, second, second_wf = pair
+    draft = await world.draft(second_wf, {"nodes": [], "edges": []})
+    async with client_for(first.user_id, first.id) as c:
+        response = await c.post(
+            f"/api/v1/ccp/workflows/{second_wf}/draft/discard",
+            params={"expected_draft_id": draft},
+        )
+    assert response.status_code == 404
+    row = await world.one(
+        "SELECT status FROM workflow_definitions WHERE id = :d", d=draft
+    )
+    assert row.status == "draft"
+    await _untouched(world, second_wf)
