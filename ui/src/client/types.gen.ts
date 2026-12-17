@@ -535,6 +535,8 @@ export type ByokPipelineAiModelConfiguration = {
     } & DeepgramTtsConfiguration) | ({
         provider: 'google';
     } & GoogleTtsConfiguration) | ({
+        provider: 'google_gemini';
+    } & GoogleGeminiTtsConfiguration) | ({
         provider: 'openai';
     } & OpenAittsService) | ({
         provider: 'elevenlabs';
@@ -571,6 +573,10 @@ export type ByokPipelineAiModelConfiguration = {
     } & OpenAisttConfiguration) | ({
         provider: 'google';
     } & GoogleSttConfiguration) | ({
+        provider: 'google_gemini';
+    } & GoogleGeminiSttConfiguration) | ({
+        provider: 'muse';
+    } & MuseSttConfiguration) | ({
         provider: 'dograh';
     } & DograhSttService) | ({
         provider: 'speechmatics';
@@ -756,6 +762,69 @@ export type CalculatorToolDefinition = {
 };
 
 /**
+ * CallDetailResponse
+ */
+export type CallDetailResponse = {
+    /**
+     * Run Id
+     */
+    run_id: number;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Ai Seconds
+     */
+    ai_seconds: number;
+    /**
+     * Outcome
+     */
+    outcome: 'ai_completed' | 'transferred' | 'transfer_failed' | 'system_error' | 'unrecorded';
+    /**
+     * Handed Off
+     */
+    handed_off: boolean;
+    /**
+     * Category
+     */
+    category: string | null;
+    /**
+     * Caller Masked
+     */
+    caller_masked: string | null;
+    /**
+     * Did
+     */
+    did: string | null;
+    /**
+     * Recording Status
+     */
+    recording_status: 'available' | 'expired' | 'notice_failed' | 'notice_disabled' | 'none';
+    /**
+     * Transcript Status
+     */
+    transcript_status: 'available' | 'expired' | 'none';
+    retention: Retention;
+    /**
+     * Segments
+     */
+    segments: Array<Segment>;
+    /**
+     * Segments Truncated
+     */
+    segments_truncated: boolean;
+    /**
+     * Extracted
+     */
+    extracted: Array<Extracted>;
+    /**
+     * Extracted Truncated
+     */
+    extracted_truncated: boolean;
+};
+
+/**
  * CallDispositionCodes
  */
 export type CallDispositionCodes = {
@@ -763,6 +832,82 @@ export type CallDispositionCodes = {
      * Disposition Codes
      */
     disposition_codes?: Array<string>;
+};
+
+/**
+ * CallListResponse
+ */
+export type CallListResponse = {
+    /**
+     * Total
+     */
+    total: number;
+    /**
+     * Page
+     */
+    page: number;
+    /**
+     * Pages
+     */
+    pages: number;
+    /**
+     * Page Size
+     */
+    page_size: number;
+    /**
+     * Rows
+     */
+    rows: Array<CallRow>;
+    /**
+     * Recording Enabled
+     */
+    recording_enabled: boolean;
+    /**
+     * Caller Search
+     */
+    caller_search: 'full' | 'last4_only';
+    /**
+     * Caller Coverage From
+     */
+    caller_coverage_from: string | null;
+    /**
+     * Key Mismatch
+     */
+    key_mismatch: boolean;
+};
+
+/**
+ * CallRow
+ */
+export type CallRow = {
+    /**
+     * Run Id
+     */
+    run_id: number;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Ai Seconds
+     */
+    ai_seconds: number;
+    /**
+     * Outcome
+     */
+    outcome: 'ai_completed' | 'transferred' | 'transfer_failed' | 'system_error' | 'unrecorded';
+    /**
+     * Category
+     */
+    category: string | null;
+    /**
+     * Recording Status
+     */
+    recording_status: 'available' | 'expired' | 'notice_failed' | 'notice_disabled' | 'none';
+    /**
+     * Caller Masked
+     */
+    caller_masked: string | null;
 };
 
 /**
@@ -2439,6 +2584,20 @@ export type EndCallToolDefinition = {
 };
 
 /**
+ * Extracted
+ */
+export type Extracted = {
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Value
+     */
+    value: string | boolean | number | number;
+};
+
+/**
  * FileDescriptor
  *
  * Descriptor for a single file in a batch upload request.
@@ -2520,6 +2679,72 @@ export type GladiaSttConfiguration = {
      * Language
      *
      * ISO 639-1 language code.
+     */
+    language?: string;
+};
+
+/**
+ * Google Gemini API
+ *
+ * Gemini API (Google AI Studio) speech authenticated with a single Gemini API key - the same key as the Google LLM. No service account.
+ */
+export type GoogleGeminiSttConfiguration = {
+    /**
+     * Provider
+     */
+    provider?: 'google_gemini';
+    /**
+     * Api Key
+     *
+     * Gemini API key (Google AI Studio). Use one key, the same one as the Google LLM.
+     */
+    api_key: string | Array<string>;
+    /**
+     * Model
+     *
+     * Gemini Live transcription model.
+     */
+    model?: string;
+    /**
+     * Language
+     *
+     * BCP-47 language hint sent as typed. Leave blank for automatic language detection.
+     */
+    language?: string;
+};
+
+/**
+ * Google Gemini API
+ *
+ * Gemini API (Google AI Studio) speech authenticated with a single Gemini API key - the same key as the Google LLM. No service account.
+ */
+export type GoogleGeminiTtsConfiguration = {
+    /**
+     * Provider
+     */
+    provider?: 'google_gemini';
+    /**
+     * Api Key
+     *
+     * Gemini API key (Google AI Studio). Use one key, the same one as the Google LLM.
+     */
+    api_key: string | Array<string>;
+    /**
+     * Model
+     *
+     * Gemini API TTS model (not the Cloud TTS model names).
+     */
+    model?: string;
+    /**
+     * Voice
+     *
+     * Gemini prebuilt voice name (e.g. 'Kore'). Cloud TTS voices such as 'cmn-TW-Wavenet-A' do not work here.
+     */
+    voice?: string;
+    /**
+     * Language
+     *
+     * Language code sent to Gemini TTS. Leave blank to let the model detect the language from the text.
      */
     language?: string;
 };
@@ -3096,6 +3321,44 @@ export type ImpersonateResponse = {
 };
 
 /**
+ * ImportResponse
+ */
+export type ImportResponse = {
+    /**
+     * Definition Id
+     */
+    definition_id: number;
+    /**
+     * Version Number
+     */
+    version_number: number;
+    /**
+     * Status
+     */
+    status?: 'draft';
+    /**
+     * Discarded Draft Id
+     */
+    discarded_draft_id: number | null;
+    /**
+     * Tool Diff
+     */
+    tool_diff: Array<{
+        [key: string]: string;
+    }>;
+    /**
+     * Prompt Diff
+     */
+    prompt_diff: Array<{
+        [key: string]: string;
+    }>;
+    /**
+     * Notice
+     */
+    notice?: string;
+};
+
+/**
  * InitEmbedRequest
  *
  * Request model for initializing an embed session
@@ -3263,6 +3526,72 @@ export type LastCampaignSettingsResponse = {
     max_concurrency?: number | null;
     schedule_config?: ScheduleConfigResponse | null;
     circuit_breaker?: CircuitBreakerConfigResponse | null;
+};
+
+/**
+ * LiveKitDidMappingCurrent
+ *
+ * The existing row's binding, returned on a conflict. Never carries the
+ * owning config's credentials.
+ */
+export type LiveKitDidMappingCurrent = {
+    /**
+     * Workflow Id
+     */
+    workflow_id: number | null;
+    /**
+     * Is Active
+     */
+    is_active: boolean;
+    /**
+     * Provider
+     */
+    provider: string;
+};
+
+/**
+ * LiveKitDidMappingRequest
+ */
+export type LiveKitDidMappingRequest = {
+    /**
+     * Address
+     */
+    address: string;
+    /**
+     * Workflow Id
+     */
+    workflow_id: number;
+    /**
+     * Overwrite
+     */
+    overwrite?: boolean;
+};
+
+/**
+ * LiveKitDidMappingResponse
+ */
+export type LiveKitDidMappingResponse = {
+    /**
+     * Status
+     */
+    status: 'created' | 'unchanged' | 'rebound' | 'conflict';
+    /**
+     * Config Id
+     */
+    config_id: number;
+    /**
+     * Phone Number Id
+     */
+    phone_number_id: number;
+    /**
+     * Address Normalized
+     */
+    address_normalized: string;
+    /**
+     * Workflow Id
+     */
+    workflow_id: number;
+    current?: LiveKitDidMappingCurrent | null;
 };
 
 /**
@@ -3629,6 +3958,65 @@ export type MiniMaxTtsConfiguration = {
 };
 
 /**
+ * MissedCallsResponse
+ */
+export type MissedCallsResponse = {
+    counts: MissedCounts;
+    /**
+     * Items
+     */
+    items: Array<MissedItem>;
+    /**
+     * Unsettled Run Ids
+     */
+    unsettled_run_ids: Array<number>;
+};
+
+/**
+ * MissedCounts
+ */
+export type MissedCounts = {
+    /**
+     * Transfer Failed
+     */
+    transfer_failed: number;
+    /**
+     * System Error
+     */
+    system_error: number;
+    /**
+     * After Hours
+     */
+    after_hours: number;
+    /**
+     * Ai Unresolved
+     */
+    ai_unresolved: number;
+};
+
+/**
+ * MissedItem
+ */
+export type MissedItem = {
+    /**
+     * Run Id
+     */
+    run_id: number;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Caller Masked
+     */
+    caller_masked: string | null;
+    /**
+     * Reason
+     */
+    reason: 'transfer_failed' | 'system_error' | 'after_hours' | 'ai_unresolved';
+};
+
+/**
  * MoveWorkflowToFolderRequest
  *
  * Move a workflow into a folder, or to "Uncategorized" when null.
@@ -3638,6 +4026,36 @@ export type MoveWorkflowToFolderRequest = {
      * Folder Id
      */
     folder_id?: number | null;
+};
+
+/**
+ * Meta Muse
+ *
+ * Meta Muse realtime speech recognition. For the Muse LLM use the OpenAI provider with base URL https://api.meta.ai/v1.
+ */
+export type MuseSttConfiguration = {
+    /**
+     * Provider
+     */
+    provider?: 'muse';
+    /**
+     * Api Key
+     *
+     * Muse API key.
+     */
+    api_key: string | Array<string>;
+    /**
+     * Model
+     *
+     * Muse realtime transcription model.
+     */
+    model?: string;
+    /**
+     * Language
+     *
+     * Comma-separated Muse language names to bias recognition toward.
+     */
+    language?: string;
 };
 
 /**
@@ -4710,6 +5128,20 @@ export type RedialCampaignRequest = {
 };
 
 /**
+ * Retention
+ */
+export type Retention = {
+    /**
+     * Audio Days
+     */
+    audio_days: number;
+    /**
+     * Transcript
+     */
+    transcript: number | 'never' | null;
+};
+
+/**
  * RetryConfigRequest
  */
 export type RetryConfigRequest = {
@@ -4819,6 +5251,40 @@ export type RimeTtsConfiguration = {
      * ISO 639-1 language code.
      */
     language?: string;
+};
+
+/**
+ * RollbackResponse
+ */
+export type RollbackResponse = {
+    /**
+     * Id
+     */
+    id: number;
+    /**
+     * Version Number
+     */
+    version_number: number;
+    /**
+     * Status
+     */
+    status?: 'published';
+    /**
+     * Tools Restored
+     */
+    tools_restored: boolean;
+    /**
+     * Tools Not Restored Reason
+     */
+    tools_not_restored_reason: string | null;
+    /**
+     * Overwritten Tool Fields
+     */
+    overwritten_tool_fields: Array<string>;
+    /**
+     * Discarded Draft Id
+     */
+    discarded_draft_id: number | null;
 };
 
 /**
@@ -4959,6 +5425,36 @@ export type ScheduleConfigResponse = {
      * Slots
      */
     slots: Array<TimeSlotResponse>;
+};
+
+/**
+ * Segment
+ */
+export type Segment = {
+    /**
+     * At
+     */
+    at: string | null;
+    /**
+     * Offset Ms
+     */
+    offset_ms: number | null;
+    /**
+     * Seekable
+     */
+    seekable: boolean;
+    /**
+     * Speaker
+     */
+    speaker: 'caller' | 'ai';
+    /**
+     * Text
+     */
+    text: string;
+    /**
+     * Source
+     */
+    source: 'ai_leg';
 };
 
 /**
@@ -6213,6 +6709,28 @@ export type UpdateWorkflowStatusRequest = {
 };
 
 /**
+ * UsageDay
+ */
+export type UsageDay = {
+    /**
+     * Calls
+     */
+    calls: number;
+    /**
+     * Ai Completed
+     */
+    ai_completed: number;
+    /**
+     * Transferred
+     */
+    transferred: number;
+    /**
+     * Date
+     */
+    date: string;
+};
+
+/**
  * UsageHistoryResponse
  */
 export type UsageHistoryResponse = {
@@ -6244,6 +6762,76 @@ export type UsageHistoryResponse = {
      * Total Pages
      */
     total_pages: number;
+};
+
+/**
+ * UsageOutcomes
+ */
+export type UsageOutcomes = {
+    /**
+     * Ai Completed
+     */
+    ai_completed: number;
+    /**
+     * Transferred
+     */
+    transferred: number;
+    /**
+     * Transfer Failed
+     */
+    transfer_failed: number;
+    /**
+     * System Error
+     */
+    system_error: number;
+    /**
+     * Unrecorded
+     */
+    unrecorded: number;
+};
+
+/**
+ * UsageReportResponse
+ */
+export type UsageReportResponse = {
+    /**
+     * Calls
+     */
+    calls: number;
+    /**
+     * Ai Seconds
+     */
+    ai_seconds: number;
+    outcomes: UsageOutcomes;
+    /**
+     * Daily
+     */
+    daily: Array<UsageDay>;
+    /**
+     * Categories
+     */
+    categories: {
+        [key: string]: UsageSplit;
+    };
+    unclassified: UsageSplit;
+};
+
+/**
+ * UsageSplit
+ */
+export type UsageSplit = {
+    /**
+     * Calls
+     */
+    calls: number;
+    /**
+     * Ai Completed
+     */
+    ai_completed: number;
+    /**
+     * Transferred
+     */
+    transferred: number;
 };
 
 /**
@@ -6366,6 +6954,58 @@ export type ValidationError = {
     ctx?: {
         [key: string]: unknown;
     };
+};
+
+/**
+ * VersionMetaItem
+ */
+export type VersionMetaItem = {
+    /**
+     * Definition Id
+     */
+    definition_id: number;
+    /**
+     * Version Number
+     */
+    version_number: number;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Snapshot Origin
+     */
+    snapshot_origin: 'publish' | 'rollback' | 'backfill' | 'none';
+    /**
+     * Snapshot Tool Uuid
+     */
+    snapshot_tool_uuid: string | null;
+    /**
+     * Differing Fields
+     */
+    differing_fields: Array<string> | null;
+};
+
+/**
+ * VersionMetaResponse
+ */
+export type VersionMetaResponse = {
+    /**
+     * Draft Id
+     */
+    draft_id: number | null;
+    /**
+     * Transfer Tool Uuid
+     */
+    transfer_tool_uuid: string | null;
+    /**
+     * Transfer Tool Workflow Count
+     */
+    transfer_tool_workflow_count: number | null;
+    /**
+     * Versions
+     */
+    versions: Array<VersionMetaItem>;
 };
 
 /**
@@ -7693,6 +8333,57 @@ export type LivekitInboundApiV1LivekitInboundSecretPostResponses = {
     200: unknown;
 };
 
+export type EnsureDidMappingApiV1LivekitDidMappingsPostData = {
+    body: LiveKitDidMappingRequest;
+    headers?: {
+        /**
+         * Authorization
+         */
+        authorization?: string | null;
+        /**
+         * X-Api-Key
+         */
+        'X-API-Key'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/livekit/did-mappings';
+};
+
+export type EnsureDidMappingApiV1LivekitDidMappingsPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Number bound elsewhere in this organization (status=conflict; current.provider tells whether overwrite can help), or held by another organization (detail=did_taken, no holder information)
+     */
+    409: LiveKitDidMappingResponse;
+    /**
+     * Not a PSTN number, or the org's livekit container config is ambiguous (detail)
+     */
+    422: unknown;
+    /**
+     * Concurrent write; retry
+     */
+    503: unknown;
+};
+
+export type EnsureDidMappingApiV1LivekitDidMappingsPostError = EnsureDidMappingApiV1LivekitDidMappingsPostErrors[keyof EnsureDidMappingApiV1LivekitDidMappingsPostErrors];
+
+export type EnsureDidMappingApiV1LivekitDidMappingsPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: LiveKitDidMappingResponse;
+    /**
+     * Created
+     */
+    201: LiveKitDidMappingResponse;
+};
+
+export type EnsureDidMappingApiV1LivekitDidMappingsPostResponse = EnsureDidMappingApiV1LivekitDidMappingsPostResponses[keyof EnsureDidMappingApiV1LivekitDidMappingsPostResponses];
+
 export type ImpersonateApiV1SuperuserImpersonatePostData = {
     body: ImpersonateRequest;
     headers?: {
@@ -8114,6 +8805,10 @@ export type PublishWorkflowApiV1WorkflowWorkflowIdPublishPostData = {
     body?: never;
     headers?: {
         /**
+         * X-Ccp-Actor
+         */
+        'X-CCP-Actor'?: string | null;
+        /**
          * Authorization
          */
         authorization?: string | null;
@@ -8128,7 +8823,12 @@ export type PublishWorkflowApiV1WorkflowWorkflowIdPublishPostData = {
          */
         workflow_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Expected Draft Id
+         */
+        expected_draft_id?: number | null;
+    };
     url: '/api/v1/workflow/{workflow_id}/publish';
 };
 
@@ -12536,6 +13236,670 @@ export type GetDailyRunsDetailApiV1OrganizationsReportsDailyRunsGetResponses = {
 
 export type GetDailyRunsDetailApiV1OrganizationsReportsDailyRunsGetResponse = GetDailyRunsDetailApiV1OrganizationsReportsDailyRunsGetResponses[keyof GetDailyRunsDetailApiV1OrganizationsReportsDailyRunsGetResponses];
 
+export type UsageReportApiV1InternalUsageReportGetData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Dograh-Devops-Secret
+         */
+        'X-Dograh-Devops-Secret'?: string | null;
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+    };
+    path?: never;
+    query: {
+        /**
+         * From
+         */
+        from: string;
+        /**
+         * To
+         */
+        to: string;
+        /**
+         * Timezone
+         */
+        timezone: string;
+        /**
+         * Codes
+         */
+        codes?: Array<string>;
+    };
+    url: '/api/v1/internal/usage-report';
+};
+
+export type UsageReportApiV1InternalUsageReportGetErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UsageReportApiV1InternalUsageReportGetError = UsageReportApiV1InternalUsageReportGetErrors[keyof UsageReportApiV1InternalUsageReportGetErrors];
+
+export type UsageReportApiV1InternalUsageReportGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageReportResponse;
+};
+
+export type UsageReportApiV1InternalUsageReportGetResponse = UsageReportApiV1InternalUsageReportGetResponses[keyof UsageReportApiV1InternalUsageReportGetResponses];
+
+export type QueryCallsApiV1InternalCallRecordsQueryPostData = {
+    /**
+     * CallQueryBody
+     */
+    body: {
+        /**
+         * From
+         */
+        from: string;
+        /**
+         * To
+         */
+        to: string;
+        /**
+         * Timezone
+         */
+        timezone: string;
+        /**
+         * Codes
+         */
+        codes?: Array<string>;
+        /**
+         * Outcome
+         */
+        outcome?: string | null;
+        /**
+         * Category
+         */
+        category?: string | null;
+        /**
+         * Uncategorized
+         */
+        uncategorized?: boolean;
+        /**
+         * Caller
+         */
+        caller?: string | null;
+        /**
+         * Sort
+         */
+        sort?: string;
+        /**
+         * Order
+         */
+        order?: string;
+        /**
+         * Page
+         */
+        page?: number;
+    };
+    headers?: {
+        /**
+         * X-Dograh-Call-Records-Secret
+         */
+        'X-Dograh-Call-Records-Secret'?: string | null;
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/internal/call-records/query';
+};
+
+export type QueryCallsApiV1InternalCallRecordsQueryPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type QueryCallsApiV1InternalCallRecordsQueryPostError = QueryCallsApiV1InternalCallRecordsQueryPostErrors[keyof QueryCallsApiV1InternalCallRecordsQueryPostErrors];
+
+export type QueryCallsApiV1InternalCallRecordsQueryPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: CallListResponse;
+};
+
+export type QueryCallsApiV1InternalCallRecordsQueryPostResponse = QueryCallsApiV1InternalCallRecordsQueryPostResponses[keyof QueryCallsApiV1InternalCallRecordsQueryPostResponses];
+
+export type GetCallApiV1InternalCallRecordsRunIdGetData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Dograh-Call-Records-Secret
+         */
+        'X-Dograh-Call-Records-Secret'?: string | null;
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+    };
+    path: {
+        /**
+         * Run Id
+         */
+        run_id: string;
+    };
+    query?: {
+        /**
+         * Codes
+         */
+        codes?: Array<string>;
+    };
+    url: '/api/v1/internal/call-records/{run_id}';
+};
+
+export type GetCallApiV1InternalCallRecordsRunIdGetErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetCallApiV1InternalCallRecordsRunIdGetError = GetCallApiV1InternalCallRecordsRunIdGetErrors[keyof GetCallApiV1InternalCallRecordsRunIdGetErrors];
+
+export type GetCallApiV1InternalCallRecordsRunIdGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: CallDetailResponse;
+};
+
+export type GetCallApiV1InternalCallRecordsRunIdGetResponse = GetCallApiV1InternalCallRecordsRunIdGetResponses[keyof GetCallApiV1InternalCallRecordsRunIdGetResponses];
+
+export type GetAudioApiV1InternalCallRecordsRunIdAudioGetData = {
+    body?: never;
+    headers?: {
+        /**
+         * Range
+         */
+        Range?: string | null;
+        /**
+         * X-Dograh-Call-Records-Secret
+         */
+        'X-Dograh-Call-Records-Secret'?: string | null;
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+    };
+    path: {
+        /**
+         * Run Id
+         */
+        run_id: string;
+    };
+    query?: never;
+    url: '/api/v1/internal/call-records/{run_id}/audio';
+};
+
+export type GetAudioApiV1InternalCallRecordsRunIdAudioGetErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetAudioApiV1InternalCallRecordsRunIdAudioGetError = GetAudioApiV1InternalCallRecordsRunIdAudioGetErrors[keyof GetAudioApiV1InternalCallRecordsRunIdAudioGetErrors];
+
+export type GetAudioApiV1InternalCallRecordsRunIdAudioGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type MissedCallsApiV1InternalMissedCallsPostData = {
+    /**
+     * MissedCallsBody
+     */
+    body: {
+        /**
+         * Since
+         */
+        since: string;
+        /**
+         * Until
+         */
+        until: string;
+        /**
+         * Codes
+         */
+        codes?: Array<string>;
+        /**
+         * Carry Run Ids
+         */
+        carry_run_ids?: Array<number>;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    headers?: {
+        /**
+         * X-Dograh-Call-Records-Secret
+         */
+        'X-Dograh-Call-Records-Secret'?: string | null;
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/internal/missed-calls';
+};
+
+export type MissedCallsApiV1InternalMissedCallsPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MissedCallsApiV1InternalMissedCallsPostError = MissedCallsApiV1InternalMissedCallsPostErrors[keyof MissedCallsApiV1InternalMissedCallsPostErrors];
+
+export type MissedCallsApiV1InternalMissedCallsPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: MissedCallsResponse;
+};
+
+export type MissedCallsApiV1InternalMissedCallsPostResponse = MissedCallsApiV1InternalMissedCallsPostResponses[keyof MissedCallsApiV1InternalMissedCallsPostResponses];
+
+export type BackfillSnapshotApiV1InternalCcpVersionsWorkflowsWorkflowIdBackfillPostData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+        /**
+         * X-Dograh-Ccp-Versions-Secret
+         */
+        'X-Dograh-Ccp-Versions-Secret'?: string | null;
+    };
+    path: {
+        /**
+         * Workflow Id
+         */
+        workflow_id: number;
+    };
+    query?: never;
+    url: '/api/v1/internal/ccp-versions/workflows/{workflow_id}/backfill';
+};
+
+export type BackfillSnapshotApiV1InternalCcpVersionsWorkflowsWorkflowIdBackfillPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type BackfillSnapshotApiV1InternalCcpVersionsWorkflowsWorkflowIdBackfillPostError = BackfillSnapshotApiV1InternalCcpVersionsWorkflowsWorkflowIdBackfillPostErrors[keyof BackfillSnapshotApiV1InternalCcpVersionsWorkflowsWorkflowIdBackfillPostErrors];
+
+export type BackfillSnapshotApiV1InternalCcpVersionsWorkflowsWorkflowIdBackfillPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type ExportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdExportGetData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Ccp-Actor
+         */
+        'X-CCP-Actor'?: string | null;
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+        /**
+         * X-Dograh-Ccp-Versions-Secret
+         */
+        'X-Dograh-Ccp-Versions-Secret'?: string | null;
+    };
+    path: {
+        /**
+         * Workflow Id
+         */
+        workflow_id: number;
+    };
+    query?: {
+        /**
+         * Definition Id
+         */
+        definition_id?: number | null;
+    };
+    url: '/api/v1/internal/ccp-versions/workflows/{workflow_id}/export';
+};
+
+export type ExportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdExportGetErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ExportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdExportGetError = ExportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdExportGetErrors[keyof ExportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdExportGetErrors];
+
+export type ExportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdExportGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Ccp-Actor
+         */
+        'X-CCP-Actor'?: string | null;
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+        /**
+         * X-Dograh-Ccp-Versions-Secret
+         */
+        'X-Dograh-Ccp-Versions-Secret'?: string | null;
+    };
+    path: {
+        /**
+         * Workflow Id
+         */
+        workflow_id: number;
+    };
+    query?: {
+        /**
+         * Discard Draft
+         */
+        discard_draft?: boolean;
+        /**
+         * Expected Draft Id
+         */
+        expected_draft_id?: number | null;
+        /**
+         * Source
+         */
+        source?: 'import' | 'template';
+    };
+    url: '/api/v1/internal/ccp-versions/workflows/{workflow_id}/import';
+};
+
+export type ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostError = ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostErrors[keyof ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostErrors];
+
+export type ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostResponses = {
+    /**
+     * Successful Response
+     */
+    201: ImportResponse;
+};
+
+export type ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostResponse = ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostResponses[keyof ImportVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdImportPostResponses];
+
+export type ReleasedVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdReleasedGetData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Ccp-Organization-Id
+         */
+        'X-CCP-Organization-Id'?: string | null;
+        /**
+         * X-Dograh-Ccp-Versions-Secret
+         */
+        'X-Dograh-Ccp-Versions-Secret'?: string | null;
+    };
+    path: {
+        /**
+         * Workflow Id
+         */
+        workflow_id: number;
+    };
+    query?: never;
+    url: '/api/v1/internal/ccp-versions/workflows/{workflow_id}/released';
+};
+
+export type ReleasedVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdReleasedGetErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReleasedVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdReleasedGetError = ReleasedVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdReleasedGetErrors[keyof ReleasedVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdReleasedGetErrors];
+
+export type ReleasedVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdReleasedGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetData = {
+    body?: never;
+    headers?: {
+        /**
+         * Authorization
+         */
+        authorization?: string | null;
+        /**
+         * X-Api-Key
+         */
+        'X-API-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Workflow Id
+         */
+        workflow_id: number;
+    };
+    query?: {
+        /**
+         * Limit
+         */
+        limit?: number | null;
+        /**
+         * Offset
+         */
+        offset?: number;
+    };
+    url: '/api/v1/ccp/workflows/{workflow_id}/version-meta';
+};
+
+export type GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetError = GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetErrors[keyof GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetErrors];
+
+export type GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: VersionMetaResponse;
+};
+
+export type GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetResponse = GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetResponses[keyof GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetResponses];
+
+export type RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Ccp-Actor
+         */
+        'X-CCP-Actor'?: string | null;
+        /**
+         * Authorization
+         */
+        authorization?: string | null;
+        /**
+         * X-Api-Key
+         */
+        'X-API-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Workflow Id
+         */
+        workflow_id: number;
+        /**
+         * Definition Id
+         */
+        definition_id: number;
+    };
+    query?: {
+        /**
+         * Expected Draft Id
+         */
+        expected_draft_id?: number | null;
+        /**
+         * Discard Draft
+         */
+        discard_draft?: boolean;
+    };
+    url: '/api/v1/ccp/workflows/{workflow_id}/versions/{definition_id}/rollback';
+};
+
+export type RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostError = RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostErrors[keyof RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostErrors];
+
+export type RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: RollbackResponse;
+};
+
+export type RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostResponse = RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostResponses[keyof RollbackVersionApiV1CcpWorkflowsWorkflowIdVersionsDefinitionIdRollbackPostResponses];
+
+export type DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Ccp-Actor
+         */
+        'X-CCP-Actor'?: string | null;
+        /**
+         * Authorization
+         */
+        authorization?: string | null;
+        /**
+         * X-Api-Key
+         */
+        'X-API-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Workflow Id
+         */
+        workflow_id: number;
+    };
+    query: {
+        /**
+         * Expected Draft Id
+         */
+        expected_draft_id: number;
+    };
+    url: '/api/v1/ccp/workflows/{workflow_id}/draft/discard';
+};
+
+export type DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostError = DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostErrors[keyof DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostErrors];
+
+export type DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostResponse = DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostResponses[keyof DiscardDraftApiV1CcpWorkflowsWorkflowIdDraftDiscardPostResponses];
+
 export type GetTurnCredentialsApiV1TurnCredentialsGetData = {
     body?: never;
     headers?: {
@@ -13794,6 +15158,12 @@ export type RenameFolderApiV1FolderFolderIdPutResponse = RenameFolderApiV1Folder
 
 export type SignupApiV1AuthSignupPostData = {
     body: SignupRequest;
+    headers?: {
+        /**
+         * X-Dograh-Devops-Secret
+         */
+        'X-Dograh-Devops-Secret'?: string | null;
+    };
     path?: never;
     query?: never;
     url: '/api/v1/auth/signup';
