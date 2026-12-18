@@ -38,6 +38,8 @@ BASE = {
                 ],
                 "tool_uuids": ["t-transfer", "t-kb"],
                 "mcp_tool_filters": {"t-kb": ["search"]},
+                "closed_greeting": "現在不是營業時間",
+                "closed_action": "hangup",
             },
         }
     ],
@@ -97,6 +99,16 @@ def test_identical_graphs_have_no_diff():
         (lambda g: _node(g).update(prompt="新的"), "節點 n1 的 prompt", "+新的"),
         (lambda g: _node(g).update(greeting="嗨"), "節點 n1 的 greeting", "+嗨"),
         (
+            lambda g: _node(g).update(closed_greeting="今天公休"),
+            "節點 n1 的 closed_greeting",
+            "+今天公休",
+        ),
+        (
+            lambda g: _node(g).update(closed_action="answer"),
+            "節點 n1 的 closed_action",
+            "+answer",
+        ),
+        (
             lambda g: _edge(g).update(transition_speech="稍等"),
             "連線 e1 的 transition_speech",
             "+稍等",
@@ -107,6 +119,20 @@ def test_each_reviewed_field_shows_in_the_diff(mutate, where, added):
     changed = _changed(mutate)
     assert list(changed) == [where]
     assert added in changed[where]
+
+
+def test_removing_the_closed_greeting_shows_as_removed_lines():
+    """A template / import without the after-hours opening silently dropped it
+    on publish (7.3 MED-1): its removal must be in the diff the operator reads."""
+
+    def mutate(g):
+        del _node(g)["closed_greeting"]
+        del _node(g)["closed_action"]
+
+    changed = _changed(mutate)
+    assert set(changed) == {"節點 n1 的 closed_greeting", "節點 n1 的 closed_action"}
+    assert "-現在不是營業時間" in changed["節點 n1 的 closed_greeting"]
+    assert "-hangup" in changed["節點 n1 的 closed_action"]
 
 
 def test_tool_reference_additions_and_removals_are_listed_per_node():

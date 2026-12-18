@@ -1380,11 +1380,15 @@ def _renumber(value: Any, mapping: dict[str, str]) -> Any:
 
 
 #: Node / edge fields shown in the import review diff (G10): everything that
-#: changes what the AI says, extracts or how it routes.
+#: changes what the AI says, extracts or how it routes — including the
+#: after-hours opening and what follows it (a template without them would
+#: otherwise drop them on publish unseen: 7.3 MED-1).
 _NODE_REVIEW_FIELDS = (
     "name",
     "prompt",
     "greeting",
+    "closed_greeting",
+    "closed_action",
     "extraction_prompt",
     "extraction_variables",
 )
