@@ -328,6 +328,38 @@ await check("network failure, no-reason and empty validation copy", async () => 
     assert.ok(e.includes("頁首的錯誤清單"), e);
 });
 
+// g2 review G4：409（帶的草稿已不是伺服器的草稿）附重新整理提示並請呼叫端重讀
+await check("409 with onStale: stale hint and a re-read", async () => {
+    const { toast, calls } = fakeToast();
+    let stale = 0;
+    await runPublish({
+        workflowId: 42,
+        publish: () => sdkError(409, { detail: "草稿已變更，請重新載入" }) as never,
+        toast: toast as never,
+        onPublished: () => {},
+        onStale: () => { stale += 1; },
+    });
+    const errors = calls.filter((c) => c.kind === "error");
+    assert.equal(errors.length, 1);
+    assert.match(rendered(errors[0]), /草稿已變更/);
+    assert.match(rendered(errors[0]), /版本清單已重新整理/);
+    assert.equal(stale, 1);
+});
+
+// g2 review G11：成功提示列出發布一併套用的轉接工具欄位
+await check("success description comes from the caller", async () => {
+    const { toast, calls } = fakeToast();
+    await runPublish({
+        workflowId: 42,
+        publish: () => Promise.resolve({ data: { id: 1, overwritten_tool_fields: ["timeout"] }, error: undefined }) as never,
+        toast: toast as never,
+        onPublished: () => {},
+        successDescription: (data) => `fields=${(data as { overwritten_tool_fields: string[] }).overwritten_tool_fields}`,
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].opts?.description, "fields=timeout");
+});
+
 // 原始碼文字斷言（限制見檔頭）
 await check("header source wiring", async () => {
     const src = readFileSync(
@@ -339,7 +371,12 @@ await check("header source wiring", async () => {
         assert.ok(start >= 0, `${name} not found`);
         return src.slice(start, src.indexOf("\n    };\n", start));
     };
-    assert.ok(body("handlePublish").includes("runPublish("), "handlePublish does not call runPublish");
+    // g2 review G4：發布經 publishPlan 決定草稿，publishDraft 以 expected_draft_id 呼叫 runPublish。
+    assert.ok(body("handlePublish").includes("publishPlan("), "handlePublish does not plan the draft");
+    const publishDraft = src.slice(src.indexOf("const publishDraft = "), src.indexOf("\n        });\n", src.indexOf("const publishDraft = ")));
+    assert.ok(publishDraft.includes("runPublish("), "publishDraft does not call runPublish");
+    assert.ok(publishDraft.includes("expected_draft_id: draftId"), "publish does not send expected_draft_id");
+    assert.ok(publishDraft.includes("onStale"), "publish 409 does not re-read");
     assert.ok(body("handleDuplicate").includes("runDuplicate("), "handleDuplicate does not call runDuplicate");
     assert.equal(src.includes("toast.promise"), false, "sonner promise toast still used");
     assert.match(src, /<span[^>]*data-ccp-version-label[^>]*>\{activeVersionLabel\}<\/span>/);

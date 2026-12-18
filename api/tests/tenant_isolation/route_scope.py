@@ -36,6 +36,27 @@ ORG_SCOPED: dict[str, tuple[str, ...]] = {
         "tests/tenant_isolation/test_ccp_tenant_scope.py::test_missed_calls_only_count_own_organization",
         "tests/tenant_isolation/test_ccp_tenant_scope.py::test_missed_calls_ignore_other_organizations_carry_ids",
     ),
+    "POST /api/v1/internal/ccp-versions/workflows/{workflow_id}/backfill": (
+        "tests/tenant_isolation/test_ccp_versions_scope.py::test_backfill_of_another_organizations_workflow_is_not_found",
+    ),
+    "GET /api/v1/internal/ccp-versions/workflows/{workflow_id}/export": (
+        "tests/tenant_isolation/test_ccp_versions_scope.py::test_export_of_another_organizations_workflow_is_not_found",
+    ),
+    "POST /api/v1/internal/ccp-versions/workflows/{workflow_id}/import": (
+        "tests/tenant_isolation/test_ccp_versions_scope.py::test_import_by_a_second_tenant_is_not_found",
+    ),
+    "GET /api/v1/internal/ccp-versions/workflows/{workflow_id}/released": (
+        "tests/tenant_isolation/test_ccp_versions_scope.py::test_released_of_another_organizations_workflow_is_not_found",
+    ),
+    "GET /api/v1/ccp/workflows/{workflow_id}/version-meta": (
+        "tests/tenant_isolation/test_ccp_versions_scope.py::test_version_meta_of_another_organizations_workflow_is_not_found",
+    ),
+    "POST /api/v1/ccp/workflows/{workflow_id}/draft/discard": (
+        "tests/tenant_isolation/test_ccp_versions_scope.py::test_discard_of_another_organizations_draft_is_not_found",
+    ),
+    "POST /api/v1/ccp/workflows/{workflow_id}/versions/{definition_id}/rollback": (
+        "tests/tenant_isolation/test_ccp_versions_scope.py::test_rollback_of_another_organizations_workflow_is_not_found",
+    ),
     "GET /api/v1/s3/file-metadata": (
         "tests/tenant_isolation/test_s3_file_metadata.py::test_other_org_run_metadata_is_denied",
         "tests/tenant_isolation/test_s3_file_metadata.py::test_voicemail_metadata_is_superuser_only",

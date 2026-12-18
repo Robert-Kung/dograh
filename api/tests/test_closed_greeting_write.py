@@ -21,6 +21,7 @@ from api.services.workflow.dto import (
     closed_greeting_problems,
 )
 from api.services.workflow.node_specs import all_specs
+from api.tests.support.platform_artifacts import requires_ccp_validator
 
 CLEAN = json.loads((Path(__file__).parent / "dto_fixtures" / "clean.json").read_text())
 
@@ -209,9 +210,7 @@ async def test_publish_refuses_hangup_without_text(test_client_factory, db_sessi
     ]
 
 
-async def test_valid_values_pass_save_validate_and_publish(
-    test_client_factory, db_session
-):
+async def test_valid_values_pass_save_and_validate(test_client_factory, db_session):
     user, workflow = await _workflow(db_session, "ok", CLEAN)
     definition = _definition(closed_greeting="字" * 200, closed_action="hangup")
 
@@ -221,13 +220,29 @@ async def test_valid_values_pass_save_validate_and_publish(
             json={"workflow_definition": definition},
         )
         validated = await client.post(f"/api/v1/workflow/{workflow.id}/validate")
-        published = await client.post(f"/api/v1/workflow/{workflow.id}/publish")
 
     assert saved.status_code == 200, saved.text
     data = saved.json()["workflow_definition"]["nodes"][0]["data"]
     assert data["closed_greeting"] == "字" * 200
     assert data["closed_action"] == "hangup"
     assert validated.status_code == 200, validated.text
+
+
+# Publishing goes through ccp admission, which needs the platform's shared
+# validator (bind-mounted at /opt/platform/); the fork's own CI lacks it.
+@requires_ccp_validator
+async def test_valid_values_pass_publish(test_client_factory, db_session):
+    user, workflow = await _workflow(db_session, "ok_publish", CLEAN)
+    definition = _definition(closed_greeting="字" * 200, closed_action="hangup")
+
+    async with test_client_factory(user) as client:
+        saved = await client.put(
+            f"/api/v1/workflow/{workflow.id}",
+            json={"workflow_definition": definition},
+        )
+        published = await client.post(f"/api/v1/workflow/{workflow.id}/publish")
+
+    assert saved.status_code == 200, saved.text
     assert published.status_code == 200, published.text
 
 

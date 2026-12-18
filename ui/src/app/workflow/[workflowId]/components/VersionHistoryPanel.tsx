@@ -2,9 +2,26 @@
 
 import { formatDistanceToNow } from "date-fns";
 import { FileText, LoaderCircle, X } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
+import { VersionConfirmDialog } from "@/components/ccp/VersionConfirmDialog";
 import { Button } from "@/components/ui/button";
+import type { CcpAccess } from "@/lib/ccp/access-rules";
+import {
+    BACKFILL_SNAPSHOT_MARK,
+    type ConfirmCopy,
+    DISCARD_LABEL,
+    discardConfirmCopy,
+    isBackfilled,
+    isDiscardableDraft,
+    metaFor,
+    panelEscapeCloses,
+    ROLLBACK_LABEL,
+    rollbackAvailable,
+    rollbackConfirmCopy,
+    versionActionsVisible,
+    type VersionMeta,
+} from "@/lib/ccp/versioning";
 
 export interface WorkflowVersion {
     id: number;
@@ -27,7 +44,19 @@ interface VersionHistoryPanelProps {
     hasMore: boolean;
     loadingMore: boolean;
     onLoadMore: () => void;
+    // customer-center-platform fork（g2-single-source-console D10）：回退與捨棄草稿。
+    // 入口只對已確認的實施方、且版本中繼資料已載入時呈現（`versionActionsVisible`）。
+    access: CcpAccess;
+    meta: VersionMeta | null;
+    /** 編輯器有尚未存檔的變更：回退／捨棄後會丟失，確認框要說（review U7）。 */
+    isDirty: boolean;
+    onRollback: (version: WorkflowVersion) => Promise<void>;
+    onDiscardDraft: (draft: WorkflowVersion) => Promise<void>;
 }
+
+type PendingAction =
+    | { kind: "rollback"; version: WorkflowVersion; copy: ConfirmCopy }
+    | { kind: "discard"; version: WorkflowVersion; copy: ConfirmCopy };
 
 const statusLabel: Record<string, string> = {
     draft: "Draft",
@@ -51,16 +80,58 @@ export const VersionHistoryPanel = ({
     hasMore,
     loadingMore,
     onLoadMore,
+    access,
+    meta,
+    isDirty,
+    onRollback,
+    onDiscardDraft,
 }: VersionHistoryPanelProps) => {
+    const [pending, setPending] = useState<PendingAction | null>(null);
+    const [busy, setBusy] = useState(false);
+    const actionsVisible = versionActionsVisible(access, meta);
+    const draftRow = versions.find((v) => v.id === meta?.draft_id && v.status === "draft") ?? null;
+
+    const askRollback = (version: WorkflowVersion) => {
+        const draftId = meta?.draft_id ?? null;
+        setPending({
+            kind: "rollback",
+            version,
+            copy: rollbackConfirmCopy({
+                targetVersionNumber: version.version_number,
+                draft: draftId === null ? null : { id: draftId, versionNumber: draftRow?.version_number ?? null },
+                toolWorkflowCount: meta?.transfer_tool_workflow_count ?? null,
+                differingFields: metaFor(meta, version.id)?.differing_fields ?? null,
+                unsavedChanges: isDirty,
+            }),
+        });
+    };
+
+    const askDiscard = (version: WorkflowVersion) => {
+        setPending({ kind: "discard", version, copy: discardConfirmCopy(version.version_number, isDirty) });
+    };
+
+    // 確認框留到 await 完成才關，期間主鈕「處理中…」（review U10）。
+    const confirmPending = async () => {
+        if (!pending || busy) return;
+        const action = pending;
+        setBusy(true);
+        try {
+            if (action.kind === "rollback") await onRollback(action.version);
+            else await onDiscardDraft(action.version);
+        } finally {
+            setBusy(false);
+            setPending(null);
+        }
+    };
+
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.key === "Escape" && isOpen) {
-                onClose();
-            }
+            // 確認框開著時 Esc 只關確認框，不連面板一起關（review U4）。
+            if (panelEscapeCloses(event, isOpen, pending !== null)) onClose();
         };
         document.addEventListener("keydown", handleKeyDown);
         return () => document.removeEventListener("keydown", handleKeyDown);
-    }, [isOpen, onClose]);
+    }, [isOpen, onClose, pending]);
 
     return (
         <div
@@ -96,39 +167,80 @@ export const VersionHistoryPanel = ({
                         {versions.map((version) => {
                             const isActive = version.id === activeVersionId;
                             const date = version.published_at || version.created_at;
+                            const showRollback = actionsVisible && rollbackAvailable(version, meta);
+                            const showDiscard = actionsVisible && isDiscardableDraft(version, meta);
                             return (
-                                <button
+                                <div
                                     key={version.id}
-                                    onClick={() => onSelectVersion(version)}
-                                    className={`w-full text-left p-3 rounded-lg border transition-colors cursor-pointer ${
+                                    data-ccp-version-row={version.version_number}
+                                    className={`rounded-lg border transition-colors ${
                                         isActive
                                             ? "border-teal-500/50 bg-teal-500/10"
                                             : "border-[#2a2a2a] bg-[#222] hover:bg-[#2a2a2a]"
                                     }`}
                                 >
-                                    <div className="flex items-center justify-between mb-1.5">
-                                        <div className="flex items-center gap-2">
-                                            <FileText className="w-4 h-4 text-gray-400" />
-                                            <span className="text-sm font-medium text-white">
-                                                v{version.version_number}
-                                            </span>
+                                    <button
+                                        onClick={() => onSelectVersion(version)}
+                                        aria-current={isActive ? "true" : undefined}
+                                        className="w-full text-left p-3 cursor-pointer"
+                                    >
+                                        <div className="flex items-center justify-between mb-1.5">
+                                            <div className="flex items-center gap-2">
+                                                <FileText className="w-4 h-4 text-gray-400" />
+                                                <span className="text-sm font-medium text-white">
+                                                    v{version.version_number}
+                                                </span>
+                                            </div>
+                                            {version.status !== "archived" && (
+                                                <span
+                                                    className={`text-xs px-2 py-0.5 rounded-full border ${
+                                                        statusColor[version.status] ?? ""
+                                                    }`}
+                                                >
+                                                    {statusLabel[version.status] ?? version.status}
+                                                </span>
+                                            )}
                                         </div>
-                                        {version.status !== "archived" && (
-                                            <span
-                                                className={`text-xs px-2 py-0.5 rounded-full border ${
-                                                    statusColor[version.status] ?? ""
-                                                }`}
-                                            >
-                                                {statusLabel[version.status] ?? version.status}
-                                            </span>
+                                        <p className="text-xs text-gray-500">
+                                            {formatDistanceToNow(new Date(date), {
+                                                addSuffix: true,
+                                            })}
+                                        </p>
+                                        {isBackfilled(meta, version.id) && (
+                                            <p className="mt-1 text-xs text-amber-400" data-ccp-backfill-mark="true">
+                                                {BACKFILL_SNAPSHOT_MARK}
+                                            </p>
                                         )}
-                                    </div>
-                                    <p className="text-xs text-gray-500">
-                                        {formatDistanceToNow(new Date(date), {
-                                            addSuffix: true,
-                                        })}
-                                    </p>
-                                </button>
+                                    </button>
+                                    {(showRollback || showDiscard) && (
+                                        <div className="flex justify-end gap-2 px-3 pb-3">
+                                            {showRollback && (
+                                                <Button
+                                                    size="sm"
+                                                    variant="outline"
+                                                    disabled={busy}
+                                                    data-ccp-version-action="rollback"
+                                                    aria-label={`${ROLLBACK_LABEL} v${version.version_number}`}
+                                                    onClick={() => askRollback(version)}
+                                                >
+                                                    {ROLLBACK_LABEL}
+                                                </Button>
+                                            )}
+                                            {showDiscard && (
+                                                <Button
+                                                    size="sm"
+                                                    variant="destructive"
+                                                    disabled={busy}
+                                                    data-ccp-version-action="discard"
+                                                    aria-label={`${DISCARD_LABEL} v${version.version_number}`}
+                                                    onClick={() => askDiscard(version)}
+                                                >
+                                                    {DISCARD_LABEL}
+                                                </Button>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
                             );
                         })}
                         {hasMore && (
@@ -148,6 +260,12 @@ export const VersionHistoryPanel = ({
                     </div>
                 )}
             </div>
+            <VersionConfirmDialog
+                copy={pending?.copy ?? null}
+                busy={busy}
+                onCancel={() => setPending(null)}
+                onConfirm={() => { void confirmPending(); }}
+            />
         </div>
     );
 };

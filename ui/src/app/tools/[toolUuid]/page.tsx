@@ -57,6 +57,7 @@ import {
     validateScriptLayer,
     validateToolName,
 } from "@/lib/ccp/transfer-call-config";
+import { TRANSFER_SAVE_NOTICE_ID } from "@/lib/ccp/versioning";
 
 import {
     createMcpDefinition,
@@ -816,6 +817,7 @@ const data = await response.json();`;
                         <Button
                             onClick={handleSave}
                             disabled={isSaving}
+                            aria-describedby={isTransferCallTool && !readOnly ? TRANSFER_SAVE_NOTICE_ID : undefined}
                             {...ccpDisabledProps(saveDisabled)}
                         >
                             {isSaving ? (
