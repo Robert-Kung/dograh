@@ -269,7 +269,7 @@ await check("rollback confirm with a draft: target, call impact, tool count, fie
     assert.match(all, /轉接話術與週表會立即套用到所有通話（含進行中）/);
     assert.match(all, /引用此轉接工具的 3 個工作流/);
     assert.match(all, /將被還原的欄位：營業時間表、轉接失敗時的說明、someNewKey/);
-    assert.match(all, /未發布的草稿 v6會被捨棄/);
+    assert.match(all, /未發布的草稿 v6 會被捨棄/);
 });
 
 await check("rollback confirm without a draft says nothing about discarding", () => {
@@ -438,7 +438,7 @@ const metaWith = (extra: Record<string, unknown>) =>
 
 await check("publish plan: the loaded draft is published by its id (G4)", () => {
     assert.deepEqual(publishPlan({ current: draftRow, meta: metaWith({}) }, 6), {
-        kind: "publish", draftId: 40, attachedFields: null,
+        kind: "publish", draftId: 40, attachedFields: null, toolWorkflowCount: 2,
     });
 });
 
@@ -458,11 +458,22 @@ await check("publish plan: an attached transfer config that changes fields needs
         current: draftRow,
         meta: metaWith({ draft_has_attached_tool_config: true, draft_attached_tool_fields: ["schedule", "timeout"] }),
     }, 6);
-    assert.deepEqual(plan, { kind: "publish", draftId: 40, attachedFields: ["schedule", "timeout"] });
+    assert.deepEqual(plan, { kind: "publish", draftId: 40, attachedFields: ["schedule", "timeout"], toolWorkflowCount: 2 });
     const same = publishPlan({ current: draftRow, meta: metaWith({ draft_has_attached_tool_config: true }) }, 6);
-    assert.deepEqual(same, { kind: "publish", draftId: 40, attachedFields: null });
-    const copy = publishConfirmCopy(["schedule", "timeout"]);
+    assert.deepEqual(same, { kind: "publish", draftId: 40, attachedFields: null, toolWorkflowCount: 2 });
+    const copy = publishConfirmCopy(["schedule", "timeout"], 2);
     assert.match(lineTexts(copy).join("\n"), /發布會同時套用轉接工具設定：營業時間表、等待接聽秒數/);
+});
+
+await check("publish confirm names how many workflows share the transfer tool, like rollback (7.3 LOW-1)", () => {
+    const counted = lineTexts(publishConfirmCopy(["schedule"], 3)).join("\n");
+    assert.match(counted, /並影響引用此轉接工具的 3 個工作流/);
+    const unknown = lineTexts(publishConfirmCopy(["schedule"], null)).join("\n");
+    assert.match(unknown, /並影響引用此轉接工具的工作流（數量無法取得）/);
+    const rollback = lineTexts(rollbackConfirmCopy({
+        targetVersionNumber: 2, draft: null, toolWorkflowCount: 3, differingFields: ["schedule"],
+    })).join("\n");
+    assert.match(rollback, /並影響引用此轉接工具的 3 個工作流/);
 });
 
 await check("publish success names the overwritten tool fields (G11)", () => {

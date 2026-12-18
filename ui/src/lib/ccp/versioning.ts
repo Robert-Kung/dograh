@@ -213,12 +213,14 @@ export interface RollbackConfirmInput {
     unsavedChanges?: boolean;
 }
 
+/** 共用轉接工具的影響面；回退與發布確認框同一句（7.3 LOW-1）。null＝伺服器無法判定。 */
+function toolWorkflowsText(count: number | null): string {
+    return count === null ? '引用此轉接工具的工作流（數量無法取得）' : `引用此轉接工具的 ${count} 個工作流`;
+}
+
 export function rollbackConfirmCopy(input: RollbackConfirmInput): ConfirmCopy {
     const n = input.targetVersionNumber;
-    const count =
-        input.toolWorkflowCount === null
-            ? '引用此轉接工具的工作流（數量無法取得）'
-            : `引用此轉接工具的 ${input.toolWorkflowCount} 個工作流`;
+    const count = toolWorkflowsText(input.toolWorkflowCount);
     const fields = input.differingFields;
     const lines: ConfirmLine[] = [
         { text: `將以 v${n} 的節點圖與 prompt 產生新版本，並立即發布；編輯器將切換到新版本。` },
@@ -240,7 +242,8 @@ export function rollbackConfirmCopy(input: RollbackConfirmInput): ConfirmCopy {
         });
     }
     if (input.draft) {
-        const label = input.draft.versionNumber === null ? '目前的草稿' : `草稿 v${input.draft.versionNumber}`;
+        // 版本號與後面的中文之間留空格（7.3 LOW-2）。
+        const label = input.draft.versionNumber === null ? '目前的草稿' : `草稿 v${input.draft.versionNumber} `;
         lines.push({ text: `未發布的${label}會被捨棄，捨棄後無法復原。`, emphasis: true });
     }
     if (input.unsavedChanges) lines.push({ text: UNSAVED_LOST, emphasis: true });
@@ -381,7 +384,7 @@ export interface PublishTarget {
 
 export type PublishPlan =
     /** 照編輯器載入的草稿發布；`attachedFields` 非 null 時要先確認（會一併套用轉接工具設定）。 */
-    | { kind: 'publish'; draftId: number; attachedFields: string[] | null }
+    | { kind: 'publish'; draftId: number; attachedFields: string[] | null; toolWorkflowCount: number | null }
     /** 伺服器的草稿已不是編輯器載入的那份（被回退、捨棄、匯入換掉）。 */
     | { kind: 'stale' }
     /** 版本清單或中繼資料取不到：無法確認要發布哪一份、是否附帶工具設定。 */
@@ -400,7 +403,12 @@ export function publishPlan(target: PublishTarget | null, loadedVersionNumber: n
     }
     if (meta.draft_id !== current.id) return { kind: 'stale' };
     const fields = meta.draft_has_attached_tool_config ? meta.draft_attached_tool_fields : [];
-    return { kind: 'publish', draftId: current.id, attachedFields: fields.length > 0 ? fields : null };
+    return {
+        kind: 'publish',
+        draftId: current.id,
+        attachedFields: fields.length > 0 ? fields : null,
+        toolWorkflowCount: meta.transfer_tool_workflow_count,
+    };
 }
 
 const PUBLISH_STALE = '草稿已變更（可能已被回退、捨棄或匯入），編輯器已重新載入目前版本，請確認內容後再發布。';
@@ -419,12 +427,15 @@ export function presentPublishPlanFailure(
     });
 }
 
-export function publishConfirmCopy(fields: string[]): ConfirmCopy {
+export function publishConfirmCopy(fields: string[], toolWorkflowCount: number | null): ConfirmCopy {
     return {
         title: '發布並套用轉接工具設定？',
         lines: [
             { text: `發布會同時套用轉接工具設定：${fields.map(speechFieldLabel).join('、')}。`, emphasis: true },
-            { text: '轉接話術與週表會立即套用到所有通話（含進行中），並影響所有引用此轉接工具的工作流。', emphasis: true },
+            {
+                text: `轉接話術與週表會立即套用到所有通話（含進行中），並影響${toolWorkflowsText(toolWorkflowCount)}。`,
+                emphasis: true,
+            },
             { text: '節點圖與 prompt 只影響之後建立的通話。' },
         ],
         confirmLabel: '發布',

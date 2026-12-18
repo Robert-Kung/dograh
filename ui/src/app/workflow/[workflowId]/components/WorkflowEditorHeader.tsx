@@ -109,7 +109,9 @@ export const WorkflowEditorHeader = ({
     const [savingWorkflow, setSavingWorkflow] = useState(false);
     const [duplicating, setDuplicating] = useState(false);
     const [publishing, setPublishing] = useState(false);
-    const [pendingPublish, setPendingPublish] = useState<{ draftId: number; fields: string[] } | null>(null);
+    const [pendingPublish, setPendingPublish] = useState<
+        { draftId: number; fields: string[]; toolWorkflowCount: number | null } | null
+    >(null);
     // One discriminated-union state instead of (isEditingName, nameDraft,
     // nameError, isRenaming): they're not independent — error and saving are
     // mutually exclusive, and both are meaningless in the display state. The
@@ -165,7 +167,11 @@ export const WorkflowEditorHeader = ({
                 return;
             }
             if (plan.attachedFields) {
-                setPendingPublish({ draftId: plan.draftId, fields: plan.attachedFields });
+                setPendingPublish({
+                    draftId: plan.draftId,
+                    fields: plan.attachedFields,
+                    toolWorkflowCount: plan.toolWorkflowCount,
+                });
                 return;
             }
             await publishDraft(plan.draftId);
@@ -595,7 +601,7 @@ export const WorkflowEditorHeader = ({
                 </div>
             </div>
             <VersionConfirmDialog
-                copy={pendingPublish ? publishConfirmCopy(pendingPublish.fields) : null}
+                copy={pendingPublish ? publishConfirmCopy(pendingPublish.fields, pendingPublish.toolWorkflowCount) : null}
                 busy={publishing}
                 onCancel={() => setPendingPublish(null)}
                 onConfirm={() => { void confirmAttachedPublish(); }}
