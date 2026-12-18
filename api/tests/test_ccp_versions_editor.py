@@ -480,9 +480,19 @@ async def _transfer_message_for(world, org, definition_id) -> str:
     return config["customMessage"]
 
 
-async def test_a_call_running_before_the_rollback_transfers_with_the_v2_speech(
+async def test_a_lookup_after_the_rollback_reads_the_v2_speech(
     world, published3, monkeypatch
 ):
+    """A transfer-config lookup made after the rollback reads the v2 speech,
+    while a run created before it stays bound to v3's graph and prompt.
+
+    This only proves that ``find_transfer_call_config`` re-reads the tool
+    table on each lookup, so calls that arrive after the rollback get the v2
+    speech. A call already in progress does **not** pick it up: press-0
+    resolves its config when the call is built and the AI transfer captures
+    it on entering the node; neither re-reads afterwards (PR #60 codex
+    review; spec corrected 2026-12-18).
+    """
     org, wf, v2, v3 = published3
     monkeypatch.setenv("DOGRAH_TRANSFER_DESTINATION", "tel:+886912345678")
     run = await db_client.create_workflow_run(
