@@ -92,6 +92,17 @@ class WorkflowClient(BaseDBClient):
             )
             draft = result.scalars().first()
 
+            # ccp g2 G5: take the workflow row before writing the draft row —
+            # the order ccp publish/rollback/discard/import lock in — so the two
+            # paths cannot deadlock (40P01). The draft was read before the wait:
+            # if a publish lands meanwhile, the write below hits the guard
+            # trigger and the save is refused (the route answers 409).
+            await session.execute(
+                select(WorkflowModel.id)
+                .where(WorkflowModel.id == workflow_id)
+                .with_for_update()
+            )
+
             if draft:
                 # Update existing draft in place
                 if workflow_definition is not None:

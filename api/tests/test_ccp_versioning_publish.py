@@ -12,6 +12,7 @@ import asyncio
 import copy
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from api.db import db_client
@@ -335,24 +336,23 @@ async def test_save_waiting_on_a_publish_gets_409_and_published_content_holds(
 
 async def test_save_that_read_the_draft_before_a_publish_gets_409(world, monkeypatch):
     """Lock order 2: the save read the draft, a publish completed, then the save
-    writes — the guard trigger refuses it."""
+    takes the workflow row and writes — the guard trigger refuses it."""
     org = await world.org()
     wf = await world.workflow(org)
     validated = reception(org.tools["transfer"], org.tools["kb"], prompt="validated")
     await world.draft(wf, validated)
-    from api.db.models import WorkflowDefinitionModel
 
     maker = world.maker
     reached, release = asyncio.Event(), asyncio.Event()
 
     def stalling_maker():
-        # Stall the save after it read and modified the draft, before the
-        # UPDATE reaches the database (the next execute would autoflush it).
+        # Stall the save after it read the draft, just before it takes the
+        # workflow row lock (G5) and writes the draft.
         session = maker()
         real_execute = session.execute
 
         async def execute(*args, **kwargs):
-            if any(isinstance(o, WorkflowDefinitionModel) for o in session.dirty):
+            if getattr(args[0], "_for_update_arg", None) is not None:
                 reached.set()
                 await release.wait()
             return await real_execute(*args, **kwargs)
@@ -377,6 +377,137 @@ async def test_save_that_read_the_draft_before_a_publish_gets_409(world, monkeyp
         "SELECT workflow_json FROM workflow_definitions WHERE id = :d", d=result.id
     )
     assert row.workflow_json["nodes"][0]["data"]["prompt"] == "validated"
+
+
+async def _wait_for_lock_waiter(world, timeout=5.0):
+    """Until some backend of this database waits on a heavyweight lock."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        rows = await world.rows(
+            "SELECT 1 FROM pg_stat_activity WHERE datname = current_database()"
+            " AND wait_event_type = 'Lock'"
+        )
+        if rows:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("nothing came to wait on a row lock")
+
+
+async def test_save_takes_the_workflow_row_before_the_draft_row(world, monkeypatch):
+    """G5: publish locks ``workflows`` then the draft; the upstream save must take
+    them in the same order. While the save waits on the workflow row it must not
+    hold the draft row (otherwise publish's next lock is a 40P01 deadlock)."""
+    org = await world.org()
+    wf = await world.workflow(org)
+    validated = reception(org.tools["transfer"], org.tools["kb"], prompt="validated")
+    draft = await world.draft(wf, validated)
+
+    between, release = asyncio.Event(), asyncio.Event()
+    real_lock_draft = ver._lock_draft
+
+    async def lock_draft_later(session, workflow_id):
+        between.set()
+        await release.wait()
+        return await real_lock_draft(session, workflow_id)
+
+    monkeypatch.setattr(ver, "_lock_draft", lock_draft_later)
+    publish = asyncio.create_task(_publish(org, wf))
+    await asyncio.wait_for(between.wait(), 5)
+    late = reception(org.tools["transfer"], org.tools["kb"], prompt="late save")
+    async with client_for(org.user_id, org.id) as client:
+        save = asyncio.create_task(
+            client.put(f"/api/v1/workflow/{wf}", json={"workflow_definition": late})
+        )
+        try:
+            await _wait_for_lock_waiter(world)
+            async with world.maker() as probe:
+                await probe.execute(text("SET LOCAL lock_timeout = '200ms'"))
+                await probe.execute(
+                    text("SELECT 1 FROM workflow_definitions WHERE id = :d FOR UPDATE"),
+                    {"d": draft},
+                )
+                await probe.rollback()
+        finally:
+            release.set()
+            result = await asyncio.wait_for(publish, 10)
+            response = await asyncio.wait_for(save, 10)
+
+    assert isinstance(result, ver.PublishResult)
+    assert response.status_code == 409, response.text
+    _no_sql(response.text)
+    row = await world.one(
+        "SELECT workflow_json FROM workflow_definitions WHERE id = :d", d=result.id
+    )
+    assert row.workflow_json["nodes"][0]["data"]["prompt"] == "validated"
+
+
+class _FakeOrig(Exception):
+    def __init__(self, code):
+        super().__init__(f"secret row value {code}")
+        self.sqlstate = code
+
+
+def _db_error(code):
+    from sqlalchemy.exc import DBAPIError
+
+    return DBAPIError("UPDATE workflow_definitions SET ...", {}, _FakeOrig(code))
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [("40P01", 409), ("40001", 409), ("CCP09", 409), ("23505", 409), ("22P02", 500)],
+)
+async def test_save_route_maps_database_errors_without_the_error_text(
+    world, monkeypatch, code, status
+):
+    org = await world.org()
+    wf = await world.workflow(org)
+
+    async def failing(*_args, **_kwargs):
+        raise _db_error(code)
+
+    monkeypatch.setattr(db_client, "save_workflow_draft", failing)
+    graph = reception(org.tools["transfer"], org.tools["kb"], prompt="x")
+    async with client_for(org.user_id, org.id) as client:
+        response = await client.put(
+            f"/api/v1/workflow/{wf}", json={"workflow_definition": graph}
+        )
+    assert response.status_code == status, response.text
+    _no_sql(response.text)
+    assert "secret" not in response.text
+
+
+async def test_save_route_unexpected_error_detail_is_fixed_text(world, monkeypatch):
+    org = await world.org()
+    wf = await world.workflow(org)
+
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("secret internal state")
+
+    monkeypatch.setattr(db_client, "save_workflow_draft", failing)
+    graph = reception(org.tools["transfer"], org.tools["kb"], prompt="x")
+    async with client_for(org.user_id, org.id) as client:
+        response = await client.put(
+            f"/api/v1/workflow/{wf}", json={"workflow_definition": graph}
+        )
+    assert response.status_code == 500
+    assert "secret" not in response.text
+
+
+@pytest.mark.parametrize("code", ["23505", "40P01", "CCP09"])
+async def test_create_draft_route_maps_conflicts_to_409(world, monkeypatch, code):
+    org = await world.org()
+    wf = await world.workflow(org)
+
+    async def failing(*_args, **_kwargs):
+        raise _db_error(code)
+
+    monkeypatch.setattr(db_client, "save_workflow_draft", failing)
+    async with client_for(org.user_id, org.id) as client:
+        response = await client.post(f"/api/v1/workflow/{wf}/create-draft")
+    assert response.status_code == 409, response.text
+    assert "secret" not in response.text
 
 
 async def test_two_workflows_attaching_to_the_shared_tool_run_in_order(

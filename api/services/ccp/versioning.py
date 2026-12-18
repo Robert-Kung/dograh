@@ -55,11 +55,25 @@ _CONFLICT_SQLSTATES = {
     GUARD_SQLSTATE: "草稿已被發布或同時有人存檔，請重新載入",
 }
 
-#: Upstream draft save (``PUT /workflow/{id}``) racing a publish hits the guard
-#: trigger; two first saves racing hit the one-draft index (r3 H2). The answer
-#: is a fixed text — never the database error string.
-SAVE_CONFLICT_SQLSTATES = frozenset({GUARD_SQLSTATE, "23505"})
+#: Upstream draft save (``PUT /workflow/{id}``, ``create-draft``) racing a
+#: publish hits the guard trigger; two first saves racing hit the one-draft
+#: index (r3 H2); a deadlock or serialization failure is a retry (G5). The
+#: answer is a fixed text — never the database error string.
 SAVE_CONFLICT_MESSAGE = "草稿已被發布或同時有人存檔，請重新載入"
+_SAVE_CONFLICTS = {
+    GUARD_SQLSTATE: SAVE_CONFLICT_MESSAGE,
+    "23505": SAVE_CONFLICT_MESSAGE,
+    "40P01": _CONFLICT_SQLSTATES["40P01"],
+    "40001": _CONFLICT_SQLSTATES["40001"],
+}
+#: Fixed ``detail`` of an upstream draft save that failed otherwise; the
+#: database error goes to the log only.
+SAVE_FAILED_MESSAGE = "Failed to save workflow"
+
+
+def save_conflict_message(exc: BaseException) -> str | None:
+    """The 409 text a draft-save database error stands for, or None."""
+    return _SAVE_CONFLICTS.get(sqlstate(exc) or "")
 
 
 # ── errors ──────────────────────────────────────────────────────────────────

@@ -886,7 +886,13 @@ async def create_workflow_draft(
             status_code=404, detail=f"Workflow with id {workflow_id} not found"
         )
 
-    draft = await db_client.save_workflow_draft(workflow_id)
+    try:
+        draft = await db_client.save_workflow_draft(workflow_id)
+    except DBAPIError as e:  # ccp g2 G5: two first saves race the one-draft index
+        message = ccp_versioning.save_conflict_message(e)
+        if message is None:
+            raise
+        raise HTTPException(409, detail=message)
     return WorkflowVersionResponse(
         id=draft.id,
         version_number=draft.version_number,
@@ -1336,12 +1342,15 @@ async def update_workflow(
         raise
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    except DBAPIError as e:  # ccp g2 r3 H2: guard trigger / one-draft index
-        if ccp_versioning.sqlstate(e) not in ccp_versioning.SAVE_CONFLICT_SQLSTATES:
-            raise HTTPException(status_code=500, detail=str(e))
-        raise HTTPException(409, detail=ccp_versioning.SAVE_CONFLICT_MESSAGE)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except DBAPIError as e:  # ccp g2 r3 H2 / G5: guard, one-draft index, 40P01
+        message = ccp_versioning.save_conflict_message(e)
+        if message is None:
+            logger.exception(f"Saving workflow {workflow_id} failed")
+            raise HTTPException(500, detail=ccp_versioning.SAVE_FAILED_MESSAGE)
+        raise HTTPException(409, detail=message)
+    except Exception:
+        logger.exception(f"Saving workflow {workflow_id} failed")
+        raise HTTPException(500, detail=ccp_versioning.SAVE_FAILED_MESSAGE)
 
 
 @router.post("/{workflow_id}/duplicate")
