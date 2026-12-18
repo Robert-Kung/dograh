@@ -1377,29 +1377,68 @@ def _renumber(value: Any, mapping: dict[str, str]) -> Any:
     return out
 
 
+#: Node / edge fields shown in the import review diff (G10): everything that
+#: changes what the AI says, extracts or how it routes.
+_NODE_REVIEW_FIELDS = (
+    "name",
+    "prompt",
+    "greeting",
+    "extraction_prompt",
+    "extraction_variables",
+)
+_EDGE_REVIEW_FIELDS = ("transition_speech", "condition", "label")
+TOOL_REFS_LABEL = "工具引用"
+
+
+def _review_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)
+
+
+def _node_tool_refs(data: dict) -> list[str]:
+    """Tool UUIDs a node references (``tool_uuids`` and ``mcp_tool_filters`` keys)."""
+    refs: set[str] = set()
+    uuids = data.get("tool_uuids")
+    if isinstance(uuids, list):
+        refs.update(str(u) for u in uuids)
+    filters = data.get("mcp_tool_filters")
+    if isinstance(filters, dict):
+        refs.update(str(u) for u in filters)
+    return sorted(refs)
+
+
 def _speech_texts(workflow_json: Any) -> dict[str, str]:
-    """Prompt and spoken text per node / edge, for the full-text diff."""
+    """Reviewed text per node / edge field, and each node's tool references one
+    per line, for the full-text diff."""
     ident = adm.load().checker.safe_ident
     texts: dict[str, str] = {}
     graph = workflow_json if isinstance(workflow_json, dict) else {}
     for kind, items, fields in (
-        ("節點", graph.get("nodes") or [], ("prompt", "greeting")),
-        ("連線", graph.get("edges") or [], ("transition_speech",)),
+        ("節點", graph.get("nodes") or [], _NODE_REVIEW_FIELDS),
+        ("連線", graph.get("edges") or [], _EDGE_REVIEW_FIELDS),
     ):
         for item in items:
             data = item.get("data") if isinstance(item, dict) else None
             if not isinstance(data, dict):
                 continue
+            where = f"{kind} {ident(str(item.get('id')))} 的"
             for field in fields:
-                if isinstance(data.get(field), str):
-                    texts[f"{kind} {ident(str(item.get('id')))} 的 {field}"] = data[
-                        field
-                    ]
+                rendered = _review_text(data.get(field))
+                if rendered is not None:
+                    texts[f"{where} {field}"] = rendered
+            if kind == "節點":
+                refs = _node_tool_refs(data)
+                if refs:
+                    texts[f"{where}{TOOL_REFS_LABEL}"] = "\n".join(refs)
     return texts
 
 
 def prompt_diff(released_json: Any, draft_json: Any) -> list[dict]:
-    """Full-text unified diff of every prompt / spoken text that differs."""
+    """Full-text unified diff of every reviewed text (see :func:`_speech_texts`)
+    that differs; tool references show as added / removed lines."""
     old, new = _speech_texts(released_json), _speech_texts(draft_json)
     diffs = []
     for where in sorted(set(old) | set(new)):
