@@ -67,7 +67,8 @@ async def _first_tenant(
 
     Unset first tenant → 503 (fail-closed; bootstrap reads it as a fresh install,
     r3 H4). The header must name a tenant and equal the first tenant; another
-    tenant gets 404, like any workflow it does not own.
+    tenant — or an organization that is no tenant at all (S8) — gets 404, like
+    any workflow it does not own. A malformed header stays 400.
     """
     first = tenants.first_tenant_organization_id()
     if first is None:
@@ -78,6 +79,8 @@ async def _first_tenant(
     try:
         organization_id = await th.resolve_tenant_organization(raw)
     except th.TenantHeaderError as exc:
+        if exc.status == status.HTTP_403_FORBIDDEN:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="not found") from None
         raise HTTPException(status_code=exc.status, detail=exc.code) from None
     if organization_id != first:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="not found")
@@ -85,6 +88,22 @@ async def _first_tenant(
 
 
 FirstTenant = Annotated[int, Depends(_first_tenant)]
+
+
+async def _read_capped(request: Request) -> bytes:
+    """The request body, refused with 413 past :data:`ver.IMPORT_MAX_BYTES`
+    without reading the rest (S7): a declared length is checked first, a
+    chunked body is cut off once the cap is passed."""
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isdigit():
+        if int(declared) > ver.IMPORT_MAX_BYTES:
+            raise ver.TooLarge(ver.IMPORT_TOO_LARGE)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > ver.IMPORT_MAX_BYTES:
+            raise ver.TooLarge(ver.IMPORT_TOO_LARGE)
+    return bytes(body)
 
 
 def _http(exc: ver.VersionError) -> HTTPException:
@@ -168,7 +187,7 @@ async def import_version(
     references; 409 when a draft exists and ``discard_draft`` does not name it.
     """
     try:
-        document = ver.parse_import(await request.body())
+        document = ver.parse_import(await _read_capped(request))
         result = await ver.import_version(
             workflow_id,
             organization_id,

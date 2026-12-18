@@ -1173,6 +1173,7 @@ async def export_version(
 #: ``admission.py``: 32 tool references).
 IMPORT_MAX_BYTES = 1 * 1024 * 1024
 IMPORT_MAX_DEPTH = 100
+IMPORT_TOO_LARGE = f"匯入檔超過上限（{IMPORT_MAX_BYTES} 位元組）"
 
 EXPORT_KEYS = frozenset(
     {
@@ -1230,7 +1231,7 @@ def parse_import(raw: bytes) -> dict:
     ``ccp-workflow-export/1`` file. Names keys only, never values.
     """
     if len(raw) > IMPORT_MAX_BYTES:
-        raise TooLarge(f"匯入檔超過上限（{IMPORT_MAX_BYTES} 位元組）")
+        raise TooLarge(IMPORT_TOO_LARGE)
     try:
         document = json.loads(raw.decode("utf-8"))
     except RecursionError:

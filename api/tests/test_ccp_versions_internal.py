@@ -154,6 +154,20 @@ async def test_other_tenant_and_other_workflow_are_404(first):
     assert foreign.status_code == 404
 
 
+async def test_an_organization_that_is_not_a_tenant_is_404(first, world):
+    """S8: a non-tenant organization answers like any workflow it does not own,
+    not 403 ``tenant_unknown`` (no tenant-or-not oracle)."""
+    _org, _wf, _other, _other_wf = first
+    stranger = await world.org()
+    stranger_wf = await world.workflow(stranger)
+    async with _client() as c:
+        response = await c.post(
+            f"{BASE}/{stranger_wf}/backfill", headers=_h(stranger.id)
+        )
+    assert response.status_code == 404
+    assert "tenant" not in response.text
+
+
 async def test_backfill_without_transfer_reference_reports_reason(world, monkeypatch):
     org = await world.org()
     await world.tenant(org)
@@ -780,6 +794,50 @@ async def test_import_over_the_size_cap_is_413(hosts):
     big["workflow_json"]["nodes"][0]["data"]["prompt"] = "字" * (400 * 1024)
     response = await _import(b, b_wf, _resign(big))
     assert response.status_code == 413
+
+
+class _CountingBody:
+    """A request body handed over chunk by chunk; counts what the app pulled."""
+
+    CHUNK = 64 * 1024
+
+    def __init__(self, chunks: int):
+        self.total = chunks
+        self.pulled = 0
+
+    async def __aiter__(self):
+        for _ in range(self.total):
+            self.pulled += 1
+            yield b" " * self.CHUNK
+
+
+async def _import_stream(org, wf, body, headers=None):
+    async with _client() as c:
+        return await c.post(
+            f"{BASE}/{wf}/import",
+            content=body,
+            headers=_h(org.id, **(headers or {})),
+        )
+
+
+async def test_import_declaring_an_oversized_length_is_413_unread(hosts):
+    """S7: a Content-Length over the cap is refused before the body is read."""
+    _a, b, b_wf, _ = hosts
+    body = _CountingBody(40)
+    response = await _import_stream(
+        b, b_wf, body, {"Content-Length": str(40 * _CountingBody.CHUNK)}
+    )
+    assert response.status_code == 413
+    assert body.pulled == 0
+
+
+async def test_import_chunked_body_stops_reading_at_the_cap(hosts):
+    """S7: without a length, reading stops once the cap is passed."""
+    _a, b, b_wf, _ = hosts
+    body = _CountingBody(40)  # 2.5 MiB against a 1 MiB cap
+    response = await _import_stream(b, b_wf, body)
+    assert response.status_code == 413
+    assert body.pulled <= ver.IMPORT_MAX_BYTES // _CountingBody.CHUNK + 1
 
 
 async def test_import_over_the_depth_cap_is_413(hosts):
