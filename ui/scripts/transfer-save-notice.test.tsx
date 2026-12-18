@@ -1,5 +1,5 @@
 // customer-center-platform fork（母 repo g2-single-source-console task 3.3）：轉接工具不走
-// 草稿，表單存檔處（卡片最下方，緊接頁面的 Save 鈕）固定顯示「存檔即生效…」，
+// 草稿，表單存檔處（卡片最下方，緊接頁面的 Save 鈕）固定顯示「存檔即對新進的通話生效…」，
 // 實施方與主管都看得到。
 //
 // 跑法：`npm run test:transfer-save-notice`（scripts/render-hooks.mjs 編譯 TSX、解析 @/）。
@@ -13,7 +13,10 @@ import { TransferCallToolConfig } from "../src/app/tools/[toolUuid]/components/T
 import { formStateFromConfig } from "../src/lib/ccp/transfer-call-config.ts";
 import { TRANSFER_SAVE_NOTICE, TRANSFER_SAVE_NOTICE_ID } from "../src/lib/ccp/versioning.ts";
 
-assert.equal(TRANSFER_SAVE_NOTICE, "存檔即生效，不經草稿；下次發布時會一併記入版本");
+assert.equal(
+    TRANSFER_SAVE_NOTICE,
+    "存檔即對新進的通話生效，不經草稿；已在進行中的通話沿用先前載入的設定。下次發布時會一併記入版本",
+);
 
 function render(role: "implementer" | "supervisor" | null): string {
     return renderToStaticMarkup(

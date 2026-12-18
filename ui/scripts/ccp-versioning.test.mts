@@ -266,7 +266,10 @@ await check("rollback confirm with a draft: target, call impact, tool count, fie
     const all = [copy.title, ...lineTexts(copy)].join("\n");
     assert.match(copy.title, /v2/);
     assert.match(all, /節點圖與 prompt 只影響之後建立的通話/);
-    assert.match(all, /轉接話術與週表會立即套用到所有通話（含進行中）/);
+    assert.match(all, /轉接話術與週表會立即套用到新進的通話/);
+    // PR #60 codex review：進行中的通話沿用先前載入的設定，不得承諾「含進行中」。
+    assert.match(all, /已在進行中的通話沿用先前載入的設定/);
+    assert.doesNotMatch(all, /含進行中/);
     assert.match(all, /引用此轉接工具的 3 個工作流/);
     assert.match(all, /將被還原的欄位：營業時間表、轉接失敗時的說明、someNewKey/);
     assert.match(all, /未發布的草稿 v6 會被捨棄/);
@@ -278,13 +281,13 @@ await check("rollback confirm without a draft says nothing about discarding", ()
     });
     const all = lineTexts(copy).join("\n");
     assert.doesNotMatch(all, /捨棄/);
-    assert.match(all, /立即套用到所有通話（含進行中）/, "the call impact is stated even when not comparable");
+    assert.match(all, /立即套用到新進的通話/, "the call impact is stated even when not comparable");
     assert.match(all, /數量無法取得/);
     assert.match(all, /沒有可比對的轉接工具快照/);
     const same = rollbackConfirmCopy({ targetVersionNumber: 2, draft: null, toolWorkflowCount: 1, differingFields: [] });
-    // review U6：快照與現值相同時不能同時說「會立即套用到所有通話」。
+    // review U6：快照與現值相同時不能同時說「會立即套用」。
     assert.match(lineTexts(same).join("\n"), /轉接工具設定不變/);
-    assert.doesNotMatch(lineTexts(same).join("\n"), /立即套用到所有通話/);
+    assert.doesNotMatch(lineTexts(same).join("\n"), /立即套用/);
     assert.equal(same.destructive, false);
 });
 
@@ -309,7 +312,7 @@ await check("rollback confirm: in-call impact and irreversible draft loss are em
         targetVersionNumber: 2, draft: { id: 40, versionNumber: 6 }, toolWorkflowCount: 3, differingFields: ["schedule"],
     });
     const strong = copy.lines.filter((l) => l.emphasis).map((l) => l.text).join("\n");
-    assert.match(strong, /含進行中/);
+    assert.match(strong, /已在進行中的通話沿用先前載入的設定/);
     assert.match(strong, /捨棄後無法復原/);
     assert.doesNotMatch(strong, /只影響之後建立的通話/);
 });
@@ -463,6 +466,8 @@ await check("publish plan: an attached transfer config that changes fields needs
     assert.deepEqual(same, { kind: "publish", draftId: 40, attachedFields: null, toolWorkflowCount: 2 });
     const copy = publishConfirmCopy(["schedule", "timeout"], 2);
     assert.match(lineTexts(copy).join("\n"), /發布會同時套用轉接工具設定：營業時間表、等待接聽秒數/);
+    assert.match(lineTexts(copy).join("\n"), /立即套用到新進的通話.*已在進行中的通話沿用先前載入的設定/);
+    assert.doesNotMatch(lineTexts(copy).join("\n"), /含進行中/);
 });
 
 await check("publish confirm names how many workflows share the transfer tool, like rollback (7.3 LOW-1)", () => {

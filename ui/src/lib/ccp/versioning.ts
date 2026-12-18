@@ -35,7 +35,8 @@ import {
 export type VersionToast = Pick<typeof sonnerToast, 'success' | 'error' | 'warning'>;
 
 /** 轉接工具頁存檔處的固定說明（task 3.3，D10〈轉接工具頁〉）。 */
-export const TRANSFER_SAVE_NOTICE = '存檔即生效，不經草稿；下次發布時會一併記入版本';
+export const TRANSFER_SAVE_NOTICE =
+    '存檔即對新進的通話生效，不經草稿；已在進行中的通話沿用先前載入的設定。下次發布時會一併記入版本';
 /** 說明的元素 id：工具頁的 Save 鈕以 `aria-describedby` 指向它（review U14）。 */
 export const TRANSFER_SAVE_NOTICE_ID = 'ccp-transfer-save-notice';
 
@@ -184,7 +185,7 @@ export function rollbackQuery(
 
 export interface ConfirmLine {
     text: string;
-    /** 加強調：影響進行中通話、無法復原、會丟失的內容（review U6）。 */
+    /** 加強調：影響共用轉接工具、無法復原、會丟失的內容（review U6）。 */
     emphasis?: boolean;
 }
 
@@ -192,7 +193,7 @@ export interface ConfirmCopy {
     title: string;
     lines: ConfirmLine[];
     confirmLabel: string;
-    /** 確認鈕用 destructive 樣式（會丟東西或改到進行中通話，review U5）。 */
+    /** 確認鈕用 destructive 樣式（會丟東西或改到共用轉接工具，review U5）。 */
     destructive: boolean;
 }
 
@@ -218,20 +219,25 @@ function toolWorkflowsText(count: number | null): string {
     return count === null ? '引用此轉接工具的工作流（數量無法取得）' : `引用此轉接工具的 ${count} 個工作流`;
 }
 
+/** 轉接工具設定變更對通話的影響。通話在開始時（按 0 轉接）或進入節點時（AI 轉接工具）
+ *  載入設定，之後不重讀，所以進行中的通話用不到新值（PR #60 codex review）。 */
+function toolCallImpactText(count: number | null): string {
+    return `轉接話術與週表會立即套用到新進的通話，並影響${toolWorkflowsText(count)}；已在進行中的通話沿用先前載入的設定。`;
+}
+
 export function rollbackConfirmCopy(input: RollbackConfirmInput): ConfirmCopy {
     const n = input.targetVersionNumber;
-    const count = toolWorkflowsText(input.toolWorkflowCount);
     const fields = input.differingFields;
     const lines: ConfirmLine[] = [
         { text: `將以 v${n} 的節點圖與 prompt 產生新版本，並立即發布；編輯器將切換到新版本。` },
         { text: '節點圖與 prompt 只影響之後建立的通話；進行中的通話維持原本內容。' },
     ];
     if (fields !== null && fields.length === 0) {
-        // 快照與現值相同：不能同時說「會立即套用到所有通話」（review U6）。
+        // 快照與現值相同：不能同時說「會立即套用」（review U6）。
         lines.push({ text: '轉接工具設定不變（此版本的快照與現值相同）。' });
     } else {
         lines.push({
-            text: `轉接話術與週表會立即套用到所有通話（含進行中），並影響${count}。`,
+            text: toolCallImpactText(input.toolWorkflowCount),
             emphasis: true,
         });
         lines.push({
@@ -433,7 +439,7 @@ export function publishConfirmCopy(fields: string[], toolWorkflowCount: number |
         lines: [
             { text: `發布會同時套用轉接工具設定：${fields.map(speechFieldLabel).join('、')}。`, emphasis: true },
             {
-                text: `轉接話術與週表會立即套用到所有通話（含進行中），並影響${toolWorkflowsText(toolWorkflowCount)}。`,
+                text: toolCallImpactText(toolWorkflowCount),
                 emphasis: true,
             },
             { text: '節點圖與 prompt 只影響之後建立的通話。' },
