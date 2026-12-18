@@ -4,27 +4,20 @@ import { formatDistanceToNow } from "date-fns";
 import { FileText, LoaderCircle, X } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import {
-    AlertDialog,
-    AlertDialogCancel,
-    AlertDialogContent,
-    AlertDialogDescription,
-    AlertDialogFooter,
-    AlertDialogHeader,
-    AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { VersionConfirmDialog } from "@/components/ccp/VersionConfirmDialog";
 import { Button } from "@/components/ui/button";
 import type { CcpAccess } from "@/lib/ccp/access-rules";
 import {
     BACKFILL_SNAPSHOT_MARK,
-    canRollbackTo,
     type ConfirmCopy,
     DISCARD_LABEL,
     discardConfirmCopy,
     isBackfilled,
     isDiscardableDraft,
     metaFor,
+    panelEscapeCloses,
     ROLLBACK_LABEL,
+    rollbackAvailable,
     rollbackConfirmCopy,
     versionActionsVisible,
     type VersionMeta,
@@ -55,6 +48,8 @@ interface VersionHistoryPanelProps {
     // 入口只對已確認的實施方、且版本中繼資料已載入時呈現（`versionActionsVisible`）。
     access: CcpAccess;
     meta: VersionMeta | null;
+    /** 編輯器有尚未存檔的變更：回退／捨棄後會丟失，確認框要說（review U7）。 */
+    isDirty: boolean;
     onRollback: (version: WorkflowVersion) => Promise<void>;
     onDiscardDraft: (draft: WorkflowVersion) => Promise<void>;
 }
@@ -87,6 +82,7 @@ export const VersionHistoryPanel = ({
     onLoadMore,
     access,
     meta,
+    isDirty,
     onRollback,
     onDiscardDraft,
 }: VersionHistoryPanelProps) => {
@@ -105,36 +101,37 @@ export const VersionHistoryPanel = ({
                 draft: draftId === null ? null : { id: draftId, versionNumber: draftRow?.version_number ?? null },
                 toolWorkflowCount: meta?.transfer_tool_workflow_count ?? null,
                 differingFields: metaFor(meta, version.id)?.differing_fields ?? null,
+                unsavedChanges: isDirty,
             }),
         });
     };
 
     const askDiscard = (version: WorkflowVersion) => {
-        setPending({ kind: "discard", version, copy: discardConfirmCopy(version.version_number) });
+        setPending({ kind: "discard", version, copy: discardConfirmCopy(version.version_number, isDirty) });
     };
 
+    // 確認框留到 await 完成才關，期間主鈕「處理中…」（review U10）。
     const confirmPending = async () => {
         if (!pending || busy) return;
         const action = pending;
         setBusy(true);
-        setPending(null);
         try {
             if (action.kind === "rollback") await onRollback(action.version);
             else await onDiscardDraft(action.version);
         } finally {
             setBusy(false);
+            setPending(null);
         }
     };
 
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.key === "Escape" && isOpen) {
-                onClose();
-            }
+            // 確認框開著時 Esc 只關確認框，不連面板一起關（review U4）。
+            if (panelEscapeCloses(event, isOpen, pending !== null)) onClose();
         };
         document.addEventListener("keydown", handleKeyDown);
         return () => document.removeEventListener("keydown", handleKeyDown);
-    }, [isOpen, onClose]);
+    }, [isOpen, onClose, pending]);
 
     return (
         <div
@@ -170,7 +167,7 @@ export const VersionHistoryPanel = ({
                         {versions.map((version) => {
                             const isActive = version.id === activeVersionId;
                             const date = version.published_at || version.created_at;
-                            const showRollback = actionsVisible && canRollbackTo(version);
+                            const showRollback = actionsVisible && rollbackAvailable(version, meta);
                             const showDiscard = actionsVisible && isDiscardableDraft(version, meta);
                             return (
                                 <div
@@ -184,6 +181,7 @@ export const VersionHistoryPanel = ({
                                 >
                                     <button
                                         onClick={() => onSelectVersion(version)}
+                                        aria-current={isActive ? "true" : undefined}
                                         className="w-full text-left p-3 cursor-pointer"
                                     >
                                         <div className="flex items-center justify-between mb-1.5">
@@ -222,6 +220,7 @@ export const VersionHistoryPanel = ({
                                                     variant="outline"
                                                     disabled={busy}
                                                     data-ccp-version-action="rollback"
+                                                    aria-label={`${ROLLBACK_LABEL} v${version.version_number}`}
                                                     onClick={() => askRollback(version)}
                                                 >
                                                     {ROLLBACK_LABEL}
@@ -233,6 +232,7 @@ export const VersionHistoryPanel = ({
                                                     variant="destructive"
                                                     disabled={busy}
                                                     data-ccp-version-action="discard"
+                                                    aria-label={`${DISCARD_LABEL} v${version.version_number}`}
                                                     onClick={() => askDiscard(version)}
                                                 >
                                                     {DISCARD_LABEL}
@@ -260,28 +260,12 @@ export const VersionHistoryPanel = ({
                     </div>
                 )}
             </div>
-            <AlertDialog open={pending !== null} onOpenChange={(open) => { if (!open) setPending(null); }}>
-                {/* 面板是 z-51，確認框要在它之上。 */}
-                <AlertDialogContent className="z-[60]">
-                    <AlertDialogHeader>
-                        <AlertDialogTitle>{pending?.copy.title}</AlertDialogTitle>
-                        <AlertDialogDescription asChild>
-                            <div className="space-y-2">
-                                {pending?.copy.lines.map((line) => <p key={line}>{line}</p>)}
-                            </div>
-                        </AlertDialogDescription>
-                    </AlertDialogHeader>
-                    <AlertDialogFooter>
-                        <AlertDialogCancel>取消</AlertDialogCancel>
-                        <Button
-                            variant={pending?.kind === "discard" ? "destructive" : "default"}
-                            onClick={confirmPending}
-                        >
-                            {pending?.copy.confirmLabel}
-                        </Button>
-                    </AlertDialogFooter>
-                </AlertDialogContent>
-            </AlertDialog>
+            <VersionConfirmDialog
+                copy={pending?.copy ?? null}
+                busy={busy}
+                onCancel={() => setPending(null)}
+                onConfirm={() => { void confirmPending(); }}
+            />
         </div>
     );
 };

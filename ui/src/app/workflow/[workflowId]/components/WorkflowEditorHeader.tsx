@@ -11,6 +11,7 @@ import {
     publishWorkflowApiV1WorkflowWorkflowIdPublishPost,
 } from "@/client/sdk.gen";
 import { WorkflowError } from "@/client/types.gen";
+import { VersionConfirmDialog } from "@/components/ccp/VersionConfirmDialog";
 import { FlowEdge, FlowNode } from "@/components/flow/types";
 import { GitHubStarBadge } from "@/components/layout/GitHubStarBadge";
 import { Button } from "@/components/ui/button";
@@ -40,6 +41,15 @@ import { ccpDisabledProps } from "@/lib/ccp/notice-bar";
 // customer-center-platform fork（母 repo editor-save-publish-fix D2）：發布與複製
 // 依伺服器回應呈現（SDK 遇錯不 throw，交給 sonner 的 promise 提示會把 422 報成成功）。
 import { runDuplicate, runPublish } from "@/lib/ccp/publish-result";
+// customer-center-platform fork（g2-single-source-console review G4／G11）：發布帶上
+// 編輯器載入的草稿編號；草稿附帶轉接工具設定時先確認、成功後列出被套用的欄位。
+import {
+    presentPublishPlanFailure,
+    publishConfirmCopy,
+    publishPlan,
+    publishSuccessDescription,
+    type PublishTarget,
+} from "@/lib/ccp/versioning";
 
 interface WorkflowEditorHeaderProps {
     workflowName: string;
@@ -59,6 +69,12 @@ interface WorkflowEditorHeaderProps {
     isViewingHistoricalVersion: boolean;
     onBackToDraft: () => void;
     hasDraft: boolean;
+    /** customer-center-platform fork（g2 review G4）：編輯器目前載入的版本號。 */
+    loadedVersionNumber: number | null;
+    /** 發布前重讀版本清單與中繼資料；取不到回 null。 */
+    resolvePublishTarget: () => Promise<PublishTarget | null>;
+    /** 編輯器載入的草稿已不是伺服器的草稿：重讀目前版本。 */
+    onPublishStale: () => void;
     onPublished: () => void;
     /** customer-center-platform fork：發布被工作流驗證拒絕時，交出錯誤清單標示節點。 */
     onPublishFailed?: (errors: WorkflowError[]) => void;
@@ -79,6 +95,9 @@ export const WorkflowEditorHeader = ({
     isViewingHistoricalVersion,
     onBackToDraft,
     hasDraft,
+    loadedVersionNumber,
+    resolvePublishTarget,
+    onPublishStale,
     onPublished,
     onPublishFailed,
     workflowId,
@@ -90,6 +109,7 @@ export const WorkflowEditorHeader = ({
     const [savingWorkflow, setSavingWorkflow] = useState(false);
     const [duplicating, setDuplicating] = useState(false);
     const [publishing, setPublishing] = useState(false);
+    const [pendingPublish, setPendingPublish] = useState<{ draftId: number; fields: string[] } | null>(null);
     // One discriminated-union state instead of (isEditingName, nameDraft,
     // nameError, isRenaming): they're not independent — error and saving are
     // mutually exclusive, and both are meaningless in the display state. The
@@ -113,22 +133,55 @@ export const WorkflowEditorHeader = ({
         setSavingWorkflow(false);
     };
 
+    const publishDraft = (draftId: number) =>
+        runPublish({
+            workflowId,
+            publish: () =>
+                publishWorkflowApiV1WorkflowWorkflowIdPublishPost({
+                    path: { workflow_id: workflowId },
+                    query: { expected_draft_id: draftId },
+                }),
+            toast,
+            onPublished,
+            onPublishFailed,
+            onStale: onPublishStale,
+            successDescription: publishSuccessDescription,
+        });
+
     const handlePublish = async () => {
         if (publishing) return;
         setPublishing(true);
         try {
-            await runPublish({
-                workflowId,
-                publish: () =>
-                    publishWorkflowApiV1WorkflowWorkflowIdPublishPost({
-                        path: { workflow_id: workflowId },
-                    }),
-                toast,
-                onPublished,
-                onPublishFailed,
-            });
+            let target: PublishTarget | null = null;
+            try {
+                target = await resolvePublishTarget();
+            } catch {
+                target = null;
+            }
+            const plan = publishPlan(target, loadedVersionNumber);
+            if (plan.kind !== "publish") {
+                presentPublishPlanFailure(toast, plan, workflowId);
+                if (plan.kind === "stale") onPublishStale();
+                return;
+            }
+            if (plan.attachedFields) {
+                setPendingPublish({ draftId: plan.draftId, fields: plan.attachedFields });
+                return;
+            }
+            await publishDraft(plan.draftId);
         } finally {
             setPublishing(false);
+        }
+    };
+
+    const confirmAttachedPublish = async () => {
+        if (!pendingPublish || publishing) return;
+        setPublishing(true);
+        try {
+            await publishDraft(pendingPublish.draftId);
+        } finally {
+            setPublishing(false);
+            setPendingPublish(null);
         }
     };
 
@@ -541,6 +594,12 @@ export const WorkflowEditorHeader = ({
                     <GitHubStarBadge className="border-[#3a3a3a] bg-[#2a2a2a] text-white [&_span]:bg-transparent" source="workflow_editor_header" />
                 </div>
             </div>
+            <VersionConfirmDialog
+                copy={pendingPublish ? publishConfirmCopy(pendingPublish.fields) : null}
+                busy={publishing}
+                onCancel={() => setPendingPublish(null)}
+                onConfirm={() => { void confirmAttachedPublish(); }}
+            />
         </div>
     );
 };

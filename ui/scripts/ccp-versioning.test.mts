@@ -19,6 +19,11 @@ const {
     isDiscardableDraft,
     loadVersionMeta,
     mergeVersionMeta,
+    panelEscapeCloses,
+    publishConfirmCopy,
+    publishPlan,
+    publishSuccessDescription,
+    rollbackAvailable,
     rollbackConfirmCopy,
     rollbackQuery,
     runDiscard,
@@ -27,6 +32,9 @@ const {
 } = versioning;
 
 type Call = { kind: string; title: string; opts?: Record<string, unknown> };
+
+/** 確認框各行的文字（行是 `{ text, emphasis? }`）。 */
+const lineTexts = (copy: versioning.ConfirmCopy) => copy.lines.map((l) => l.text);
 
 function fakeToast() {
     const calls: Call[] = [];
@@ -255,7 +263,7 @@ await check("rollback confirm with a draft: target, call impact, tool count, fie
         toolWorkflowCount: 3,
         differingFields: ["schedule", "transferFailedMessage", "someNewKey"],
     });
-    const all = [copy.title, ...copy.lines].join("\n");
+    const all = [copy.title, ...lineTexts(copy)].join("\n");
     assert.match(copy.title, /v2/);
     assert.match(all, /節點圖與 prompt 只影響之後建立的通話/);
     assert.match(all, /轉接話術與週表會立即套用到所有通話（含進行中）/);
@@ -268,20 +276,75 @@ await check("rollback confirm without a draft says nothing about discarding", ()
     const copy = rollbackConfirmCopy({
         targetVersionNumber: 2, draft: null, toolWorkflowCount: null, differingFields: null,
     });
-    const all = copy.lines.join("\n");
+    const all = lineTexts(copy).join("\n");
     assert.doesNotMatch(all, /捨棄/);
     assert.match(all, /立即套用到所有通話（含進行中）/, "the call impact is stated even when not comparable");
     assert.match(all, /數量無法取得/);
     assert.match(all, /沒有可比對的轉接工具快照/);
     const same = rollbackConfirmCopy({ targetVersionNumber: 2, draft: null, toolWorkflowCount: 1, differingFields: [] });
-    assert.match(same.lines.join("\n"), /不會變更任何欄位/);
+    // review U6：快照與現值相同時不能同時說「會立即套用到所有通話」。
+    assert.match(lineTexts(same).join("\n"), /轉接工具設定不變/);
+    assert.doesNotMatch(lineTexts(same).join("\n"), /立即套用到所有通話/);
+    assert.equal(same.destructive, false);
 });
 
 await check("discard confirm says it cannot be undone", () => {
     const copy = discardConfirmCopy(6);
-    const all = [copy.title, ...copy.lines].join("\n");
+    const all = [copy.title, ...lineTexts(copy)].join("\n");
     assert.match(all, /草稿 v6/);
     assert.match(all, /此操作無法復原/);
+});
+
+await check("rollback confirm: destructive when something is lost or restored (U5)", () => {
+    const base = { targetVersionNumber: 2, toolWorkflowCount: 1 };
+    assert.equal(rollbackConfirmCopy({ ...base, draft: { id: 40, versionNumber: 6 }, differingFields: [] }).destructive, true);
+    assert.equal(rollbackConfirmCopy({ ...base, draft: null, differingFields: ["schedule"] }).destructive, true);
+    assert.equal(rollbackConfirmCopy({ ...base, draft: null, differingFields: [], unsavedChanges: true }).destructive, true);
+    assert.equal(rollbackConfirmCopy({ ...base, draft: null, differingFields: null }).destructive, false);
+    assert.equal(discardConfirmCopy(6).destructive, true);
+});
+
+await check("rollback confirm: in-call impact and irreversible draft loss are emphasised (U6)", () => {
+    const copy = rollbackConfirmCopy({
+        targetVersionNumber: 2, draft: { id: 40, versionNumber: 6 }, toolWorkflowCount: 3, differingFields: ["schedule"],
+    });
+    const strong = copy.lines.filter((l) => l.emphasis).map((l) => l.text).join("\n");
+    assert.match(strong, /含進行中/);
+    assert.match(strong, /捨棄後無法復原/);
+    assert.doesNotMatch(strong, /只影響之後建立的通話/);
+});
+
+await check("confirms say the editor switches and unsaved edits are lost (U7)", () => {
+    const rb = lineTexts(rollbackConfirmCopy({
+        targetVersionNumber: 2, draft: null, toolWorkflowCount: 1, differingFields: null, unsavedChanges: true,
+    })).join("\n");
+    assert.match(rb, /編輯器將切換到新版本/);
+    assert.match(rb, /尚未存檔的變更也會一併丟失/);
+    const clean = lineTexts(rollbackConfirmCopy({
+        targetVersionNumber: 2, draft: null, toolWorkflowCount: 1, differingFields: null,
+    })).join("\n");
+    assert.doesNotMatch(clean, /尚未存檔/);
+    assert.match(lineTexts(discardConfirmCopy(6, true)).join("\n"), /尚未存檔的變更也會一併丟失/);
+    assert.doesNotMatch(lineTexts(discardConfirmCopy(6)).join("\n"), /尚未存檔/);
+});
+
+await check("rollback / discard 422: own lead and tail, never the header error list (U8)", async () => {
+    const errors = Array.from({ length: 7 }, (_, i) => ({ kind: "node", id: String(i), field: "f", message: i === 0 ? "" : `錯誤 ${i}` }));
+    const run = await rollbackWith(fail(422, { detail: { is_valid: false, errors } }));
+    const body = text(kinds(run.calls, "error")[0]);
+    assert.match(body, /v2 的內容不符合現行規則，共 7 項/);
+    assert.match(body, /另有 2 項未列出/);
+    assert.doesNotMatch(body, /頁首/);
+    const d = await discardWith(fail(422, VALIDATION_422));
+    const dBody = text(kinds(d.calls, "error")[0]);
+    assert.match(dBody, /目前已發布版的內容不符合現行規則，共 1 項/);
+    assert.doesNotMatch(dBody, /頁首/);
+});
+
+await check("tools_restored:false reminder does not time out (U15)", async () => {
+    const run = await rollbackWith(ok({ ...ROLLBACK_OK, tools_restored: false, overwritten_tool_fields: [] }));
+    const [w] = kinds(run.calls, "warning");
+    assert.equal(w.opts?.duration, Infinity);
 });
 
 // ── 入口判定 ────────────────────────────────────────────────────────────────
@@ -304,6 +367,12 @@ await check("rollback only on once-published, non-current rows", () => {
     assert.equal(canRollbackTo(row(39, "published", "2026-12-10T00:00:00Z")), false);
     assert.equal(canRollbackTo(row(40, "draft", null)), false);
     assert.equal(canRollbackTo(row(35, "archived", null)), false, "never published");
+});
+
+await check("rollback is offered only where the row's meta is loaded (U9)", () => {
+    assert.equal(rollbackAvailable(row(30, "archived", "2026-12-01T00:00:00Z"), meta), true);
+    assert.equal(rollbackAvailable(row(20, "archived", "2026-11-01T00:00:00Z"), meta), false, "next page's meta missing");
+    assert.equal(rollbackAvailable(row(30, "archived", "2026-12-01T00:00:00Z"), null), false);
 });
 
 await check("discard only on the server's draft row", () => {
@@ -340,9 +409,66 @@ await check("version meta: failures read as null; pages merge by definition id",
         draft_id: 40, transfer_tool_uuid: "t-1", transfer_tool_workflow_count: 2,
         versions: [{ definition_id: 20, version_number: 0, status: "archived", snapshot_origin: "none", snapshot_tool_uuid: null, differing_fields: null }],
     }) as never);
+    assert.equal(first?.draft_has_attached_tool_config, false);
+    assert.deepEqual(first?.draft_attached_tool_fields, []);
+    const attached = await loadVersionMeta(ok({
+        ...META, draft_has_attached_tool_config: true, draft_attached_tool_fields: ["timeout", 7],
+    }) as never);
+    assert.equal(attached?.draft_has_attached_tool_config, true);
+    assert.deepEqual(attached?.draft_attached_tool_fields, ["timeout"]);
     const merged = mergeVersionMeta(first, second);
     assert.deepEqual(merged?.versions.map((v) => v.definition_id).sort(), [20, 30, 39, 40]);
     assert.equal(mergeVersionMeta(first, null), first);
+});
+
+await check("Esc closes the panel only when no confirm is open and nobody handled it (U4)", () => {
+    const esc = { key: "Escape", defaultPrevented: false };
+    assert.equal(panelEscapeCloses(esc, true, false), true);
+    assert.equal(panelEscapeCloses(esc, true, true), false, "confirm open");
+    assert.equal(panelEscapeCloses({ ...esc, defaultPrevented: true }, true, false), false);
+    assert.equal(panelEscapeCloses(esc, false, false), false);
+    assert.equal(panelEscapeCloses({ ...esc, key: "Enter" }, true, false), false);
+});
+
+// ── 編輯器發布（g2 review G4／G11）────────────────────────────────────────────
+
+const draftRow = { id: 40, version_number: 6, status: "draft", published_at: null };
+const metaWith = (extra: Record<string, unknown>) =>
+    ({ ...META, draft_has_attached_tool_config: false, draft_attached_tool_fields: [], ...extra }) as unknown as versioning.VersionMeta;
+
+await check("publish plan: the loaded draft is published by its id (G4)", () => {
+    assert.deepEqual(publishPlan({ current: draftRow, meta: metaWith({}) }, 6), {
+        kind: "publish", draftId: 40, attachedFields: null,
+    });
+});
+
+await check("publish plan: a different draft or no draft is stale (G4)", () => {
+    assert.deepEqual(publishPlan({ current: { ...draftRow, version_number: 7, id: 41 }, meta: metaWith({ draft_id: 41 }) }, 6), { kind: "stale" });
+    assert.deepEqual(publishPlan({ current: { id: 39, version_number: 5, status: "published", published_at: "x" }, meta: metaWith({ draft_id: null }) }, 6), { kind: "stale" });
+    assert.deepEqual(publishPlan({ current: draftRow, meta: metaWith({ draft_id: 41 }) }, 6), { kind: "stale" });
+});
+
+await check("publish plan: nothing to check against is unavailable, not a blind publish", () => {
+    assert.deepEqual(publishPlan(null, 6), { kind: "unavailable" });
+    assert.deepEqual(publishPlan({ current: draftRow, meta: null }, 6), { kind: "unavailable" });
+});
+
+await check("publish plan: an attached transfer config that changes fields needs a confirm (G11)", () => {
+    const plan = publishPlan({
+        current: draftRow,
+        meta: metaWith({ draft_has_attached_tool_config: true, draft_attached_tool_fields: ["schedule", "timeout"] }),
+    }, 6);
+    assert.deepEqual(plan, { kind: "publish", draftId: 40, attachedFields: ["schedule", "timeout"] });
+    const same = publishPlan({ current: draftRow, meta: metaWith({ draft_has_attached_tool_config: true }) }, 6);
+    assert.deepEqual(same, { kind: "publish", draftId: 40, attachedFields: null });
+    const copy = publishConfirmCopy(["schedule", "timeout"]);
+    assert.match(lineTexts(copy).join("\n"), /發布會同時套用轉接工具設定：營業時間表、等待接聽秒數/);
+});
+
+await check("publish success names the overwritten tool fields (G11)", () => {
+    assert.equal(publishSuccessDescription({ overwritten_tool_fields: ["customMessage"] }), "轉接工具設定已一併套用：轉接前的播報文字。");
+    assert.equal(publishSuccessDescription({ overwritten_tool_fields: [] }), undefined);
+    assert.equal(publishSuccessDescription({ id: 1 }), undefined);
 });
 
 if (failures.length > 0) {

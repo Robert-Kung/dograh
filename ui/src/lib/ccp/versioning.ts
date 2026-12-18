@@ -22,10 +22,12 @@ import type { CcpAccess } from './access-rules';
 import { plainText } from './denial';
 import {
     FAILURE_DURATION_MS,
+    type FailureWording,
     maskServerText,
     MAX_ITEM_LENGTH,
     presentFailure,
     settle,
+    STALE_HINT,
     writeOutcome,
     type WriteResponse,
 } from './publish-result';
@@ -34,6 +36,8 @@ export type VersionToast = Pick<typeof sonnerToast, 'success' | 'error' | 'warni
 
 /** 轉接工具頁存檔處的固定說明（task 3.3，D10〈轉接工具頁〉）。 */
 export const TRANSFER_SAVE_NOTICE = '存檔即生效，不經草稿；下次發布時會一併記入版本';
+/** 說明的元素 id：工具頁的 Save 鈕以 `aria-describedby` 指向它（review U14）。 */
+export const TRANSFER_SAVE_NOTICE_ID = 'ccp-transfer-save-notice';
 
 /** 回填（升級時補建）快照的版本標記（spec〈版本面板的回退與捨棄呈現〉）。 */
 export const BACKFILL_SNAPSHOT_MARK = '工具快照為升級時補建';
@@ -79,6 +83,10 @@ export interface VersionMeta {
     transfer_tool_uuid: string | null;
     transfer_tool_workflow_count: number | null;
     versions: VersionMetaRow[];
+    /** 草稿帶有發布時會一併套用的轉接工具設定（匯入／載入範本產生；g2 review G11）。 */
+    draft_has_attached_tool_config: boolean;
+    /** 發布會變動的轉接工具欄位名（只有名稱，沒有值）。 */
+    draft_attached_tool_fields: string[];
 }
 
 /** 版本清單的列（`/workflow/{id}/versions` 回傳的子集）。 */
@@ -103,6 +111,10 @@ export async function loadVersionMeta(
         transfer_tool_workflow_count:
             typeof data.transfer_tool_workflow_count === 'number' ? data.transfer_tool_workflow_count : null,
         versions: data.versions,
+        draft_has_attached_tool_config: data.draft_has_attached_tool_config === true,
+        draft_attached_tool_fields: Array.isArray(data.draft_attached_tool_fields)
+            ? data.draft_attached_tool_fields.filter((f): f is string => typeof f === 'string')
+            : [],
     };
 }
 
@@ -141,9 +153,24 @@ export function canRollbackTo(version: VersionRow): boolean {
     );
 }
 
+/** 列上是否呈現「回退到此版」：可回退，且這一列的中繼資料已載入——確認框要寫出
+ *  將還原的欄位，「載入更多」那一頁的中繼資料沒拿到時不能給出這個揭露（review U9）。 */
+export function rollbackAvailable(version: VersionRow, meta: VersionMeta | null): boolean {
+    return canRollbackTo(version) && metaFor(meta, version.id) !== undefined;
+}
+
 /** 「捨棄草稿」：以伺服器的 `draft_id` 為準，只掛在那一列。 */
 export function isDiscardableDraft(version: VersionRow, meta: VersionMeta | null): boolean {
     return meta?.draft_id != null && version.id === meta.draft_id && version.status === 'draft';
+}
+
+/** 版本面板的 Esc：確認框開著、或事件已被別的層處理時，不連面板一起關（review U4）。 */
+export function panelEscapeCloses(
+    event: { key: string; defaultPrevented: boolean },
+    panelOpen: boolean,
+    confirmOpen: boolean,
+): boolean {
+    return event.key === 'Escape' && panelOpen && !confirmOpen && !event.defaultPrevented;
 }
 
 /** 回退的查詢參數：有草稿才帶 `discard_draft=true` 與草稿編號（指明該草稿）。 */
@@ -155,11 +182,24 @@ export function rollbackQuery(
 
 // ── 確認框文案 ──────────────────────────────────────────────────────────────
 
+export interface ConfirmLine {
+    text: string;
+    /** 加強調：影響進行中通話、無法復原、會丟失的內容（review U6）。 */
+    emphasis?: boolean;
+}
+
 export interface ConfirmCopy {
     title: string;
-    lines: string[];
+    lines: ConfirmLine[];
     confirmLabel: string;
+    /** 確認鈕用 destructive 樣式（會丟東西或改到進行中通話，review U5）。 */
+    destructive: boolean;
 }
+
+/** 確認期間主鈕的字（review U10）。 */
+export const CONFIRM_BUSY_LABEL = '處理中…';
+
+const UNSAVED_LOST = '編輯器中尚未存檔的變更也會一併丟失。';
 
 export interface RollbackConfirmInput {
     targetVersionNumber: number;
@@ -169,6 +209,8 @@ export interface RollbackConfirmInput {
     toolWorkflowCount: number | null;
     /** 目標版快照與工具現值不同的欄位；null＝無法比對。 */
     differingFields: string[] | null;
+    /** 編輯器有尚未存檔的變更（review U7）。 */
+    unsavedChanges?: boolean;
 }
 
 export function rollbackConfirmCopy(input: RollbackConfirmInput): ConfirmCopy {
@@ -178,35 +220,46 @@ export function rollbackConfirmCopy(input: RollbackConfirmInput): ConfirmCopy {
             ? '引用此轉接工具的工作流（數量無法取得）'
             : `引用此轉接工具的 ${input.toolWorkflowCount} 個工作流`;
     const fields = input.differingFields;
-    const restored =
-        fields === null
-            ? '此版本沒有可比對的轉接工具快照；伺服器會依實際狀況決定是否還原，結果會另行提示。'
-            : fields.length === 0
-              ? '此版本的轉接工具快照與現值相同，不會變更任何欄位。'
-              : `將被還原的欄位：${fields.map(speechFieldLabel).join('、')}。`;
-    const lines = [
-        `將以 v${n} 的節點圖與 prompt 產生新版本，並立即發布。`,
-        '節點圖與 prompt 只影響之後建立的通話；進行中的通話維持原本內容。',
-        `轉接話術與週表會立即套用到所有通話（含進行中），並影響${count}。`,
-        restored,
+    const lines: ConfirmLine[] = [
+        { text: `將以 v${n} 的節點圖與 prompt 產生新版本，並立即發布；編輯器將切換到新版本。` },
+        { text: '節點圖與 prompt 只影響之後建立的通話；進行中的通話維持原本內容。' },
     ];
+    if (fields !== null && fields.length === 0) {
+        // 快照與現值相同：不能同時說「會立即套用到所有通話」（review U6）。
+        lines.push({ text: '轉接工具設定不變（此版本的快照與現值相同）。' });
+    } else {
+        lines.push({
+            text: `轉接話術與週表會立即套用到所有通話（含進行中），並影響${count}。`,
+            emphasis: true,
+        });
+        lines.push({
+            text:
+                fields === null
+                    ? '此版本沒有可比對的轉接工具快照；伺服器會依實際狀況決定是否還原，結果會另行提示。'
+                    : `將被還原的欄位：${fields.map(speechFieldLabel).join('、')}。`,
+        });
+    }
     if (input.draft) {
         const label = input.draft.versionNumber === null ? '目前的草稿' : `草稿 v${input.draft.versionNumber}`;
-        lines.push(`未發布的${label}會被捨棄，捨棄後無法復原。`);
+        lines.push({ text: `未發布的${label}會被捨棄，捨棄後無法復原。`, emphasis: true });
     }
-    return { title: `回退到 v${n}？`, lines, confirmLabel: `回退到 v${n}` };
+    if (input.unsavedChanges) lines.push({ text: UNSAVED_LOST, emphasis: true });
+    return {
+        title: `回退到 v${n}？`,
+        lines,
+        confirmLabel: `回退到 v${n}`,
+        destructive: input.draft !== null || (fields?.length ?? 0) > 0 || input.unsavedChanges === true,
+    };
 }
 
-export function discardConfirmCopy(draftVersionNumber: number | null): ConfirmCopy {
+export function discardConfirmCopy(draftVersionNumber: number | null, unsavedChanges = false): ConfirmCopy {
     const label = draftVersionNumber === null ? '目前的草稿' : `草稿 v${draftVersionNumber}`;
-    return {
-        title: '捨棄草稿？',
-        lines: [
-            `將捨棄${label}，編輯器回到目前已發布的版本。`,
-            '此操作無法復原。',
-        ],
-        confirmLabel: '捨棄草稿',
-    };
+    const lines: ConfirmLine[] = [
+        { text: `將捨棄${label}，編輯器回到目前已發布的版本。` },
+        { text: '此操作無法復原。', emphasis: true },
+    ];
+    if (unsavedChanges) lines.push({ text: UNSAVED_LOST, emphasis: true });
+    return { title: '捨棄草稿？', lines, confirmLabel: '捨棄草稿', destructive: true };
 }
 
 // ── 結果呈現 ────────────────────────────────────────────────────────────────
@@ -220,11 +273,22 @@ export interface RollbackResult {
     discarded_draft_id: number | null;
 }
 
-const STALE_HINT = '版本狀態可能已被其他人變更，版本清單已重新整理，請確認後再試。';
 const NOT_RESTORED_FALLBACK = '伺服器沒有附上原因。';
 
-function failureOutcome(response: WriteResponse) {
-    const outcome = writeOutcome(response);
+/** 回退／捨棄後編輯器載入新版本失敗時的持久提示；編輯器同時停用存檔（review U3）。 */
+export const RELOAD_FAILED_NOTICE = '已回退／捨棄，但編輯器未能載入新版本，請重新整理頁面再編輯';
+
+/** 回退與捨棄驗的是別的版本，不填頁首的錯誤清單：措辭不指向頁首（review U8）。 */
+export function versionFailureWording(subject: string): FailureWording {
+    return {
+        emptyValidationItem: '有一項驗證錯誤沒有附上說明。',
+        extraTail: (extra) => `另有 ${extra} 項未列出。`,
+        validationLead: (total) => `${subject}的內容不符合現行規則，共 ${total} 項：`,
+    };
+}
+
+function failureOutcome(response: WriteResponse, wording: FailureWording) {
+    const outcome = writeOutcome(response, wording);
     if (!outcome.ok && !outcome.fromGateway && response.response?.status === 409) {
         return { ...outcome, items: [...outcome.items, STALE_HINT] };
     }
@@ -250,9 +314,10 @@ export async function runRollback({
     onFailed,
 }: RunRollbackOptions): Promise<void> {
     const response = await settle(rollback);
-    const outcome = failureOutcome(response);
+    const wording = versionFailureWording(`v${targetVersionNumber} `);
+    const outcome = failureOutcome(response, wording);
     if (!outcome.ok) {
-        presentFailure(toast, outcome, '回退失敗', `ccp-rollback-failed:${workflowId}`);
+        presentFailure(toast, outcome, '回退失敗', `ccp-rollback-failed:${workflowId}`, wording);
         onFailed?.();
         return;
     }
@@ -272,7 +337,8 @@ export async function runRollback({
         toast.warning('轉接工具設定未還原', {
             id: `ccp-rollback-tools:${workflowId}`,
             description: `轉接話術與週表維持現值。${reason}`,
-            duration: FAILURE_DURATION_MS,
+            // 需要實施方自行處理（工具已非唯一受管工具等），不自動消失（review U15）。
+            duration: Infinity,
         });
     }
     onRolledBack(result);
@@ -294,12 +360,82 @@ export async function runDiscard({
     onFailed,
 }: RunDiscardOptions): Promise<void> {
     const response = await settle(discard);
-    const outcome = failureOutcome(response);
+    const wording = versionFailureWording('目前已發布版');
+    const outcome = failureOutcome(response, wording);
     if (!outcome.ok) {
-        presentFailure(toast, outcome, '捨棄草稿失敗', `ccp-discard-failed:${workflowId}`);
+        presentFailure(toast, outcome, '捨棄草稿失敗', `ccp-discard-failed:${workflowId}`, wording);
         onFailed?.();
         return;
     }
     toast.success('草稿已捨棄');
     onDiscarded();
+}
+
+// ── 編輯器發布（g2 review G4／G11）──────────────────────────────────────────
+
+/** 發布前向伺服器確認的目前狀態：版本清單第一頁的目前版，與版本中繼資料。 */
+export interface PublishTarget {
+    current: VersionRow | undefined;
+    meta: VersionMeta | null;
+}
+
+export type PublishPlan =
+    /** 照編輯器載入的草稿發布；`attachedFields` 非 null 時要先確認（會一併套用轉接工具設定）。 */
+    | { kind: 'publish'; draftId: number; attachedFields: string[] | null }
+    /** 伺服器的草稿已不是編輯器載入的那份（被回退、捨棄、匯入換掉）。 */
+    | { kind: 'stale' }
+    /** 版本清單或中繼資料取不到：無法確認要發布哪一份、是否附帶工具設定。 */
+    | { kind: 'unavailable' };
+
+/**
+ * 發布帶上**編輯器載入的**草稿編號（`expected_draft_id`）：草稿以版本號辨認——
+ * 草稿原地存檔版本號不變，被換掉的草稿一定是新版本號。草稿帶附帶的轉接工具設定、
+ * 且會變動欄位時，要先揭露再發布（G11）。
+ */
+export function publishPlan(target: PublishTarget | null, loadedVersionNumber: number | null): PublishPlan {
+    if (!target || !target.meta) return { kind: 'unavailable' };
+    const { current, meta } = target;
+    if (!current || current.status !== 'draft' || current.version_number !== loadedVersionNumber) {
+        return { kind: 'stale' };
+    }
+    if (meta.draft_id !== current.id) return { kind: 'stale' };
+    const fields = meta.draft_has_attached_tool_config ? meta.draft_attached_tool_fields : [];
+    return { kind: 'publish', draftId: current.id, attachedFields: fields.length > 0 ? fields : null };
+}
+
+const PUBLISH_STALE = '草稿已變更（可能已被回退、捨棄或匯入），編輯器已重新載入目前版本，請確認內容後再發布。';
+const PUBLISH_UNAVAILABLE = '無法確認目前的草稿與其附帶的轉接工具設定，請稍後再試。';
+
+/** `publishPlan` 不是 publish 時的失敗提示（恰一則）。 */
+export function presentPublishPlanFailure(
+    toast: VersionToast,
+    plan: Exclude<PublishPlan, { kind: 'publish' }>,
+    workflowId: number,
+): void {
+    toast.error('發布失敗', {
+        id: `ccp-publish-failed:${workflowId}`,
+        description: plan.kind === 'stale' ? `${PUBLISH_STALE}${STALE_HINT}` : PUBLISH_UNAVAILABLE,
+        duration: FAILURE_DURATION_MS,
+    });
+}
+
+export function publishConfirmCopy(fields: string[]): ConfirmCopy {
+    return {
+        title: '發布並套用轉接工具設定？',
+        lines: [
+            { text: `發布會同時套用轉接工具設定：${fields.map(speechFieldLabel).join('、')}。`, emphasis: true },
+            { text: '轉接話術與週表會立即套用到所有通話（含進行中），並影響所有引用此轉接工具的工作流。', emphasis: true },
+            { text: '節點圖與 prompt 只影響之後建立的通話。' },
+        ],
+        confirmLabel: '發布',
+        destructive: false,
+    };
+}
+
+/** 發布成功提示的說明：伺服器回報被附帶設定覆寫的轉接工具欄位（G11）。 */
+export function publishSuccessDescription(data: unknown): string | undefined {
+    const fields = (data as { overwritten_tool_fields?: unknown } | undefined)?.overwritten_tool_fields;
+    if (!Array.isArray(fields) || fields.length === 0) return undefined;
+    const names = fields.filter((f): f is string => typeof f === 'string').map(speechFieldLabel);
+    return names.length > 0 ? `轉接工具設定已一併套用：${names.join('、')}。` : undefined;
 }

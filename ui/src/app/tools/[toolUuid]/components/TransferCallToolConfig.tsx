@@ -47,7 +47,7 @@ import {
     type TransferMessageType,
     type WeeklySchedule,
 } from "@/lib/ccp/transfer-call-config";
-import { TRANSFER_SAVE_NOTICE } from "@/lib/ccp/versioning";
+import { TRANSFER_SAVE_NOTICE, TRANSFER_SAVE_NOTICE_ID } from "@/lib/ccp/versioning";
 
 export interface TransferCallToolConfigProps {
     name: string;
@@ -387,14 +387,19 @@ export function TransferCallToolConfig({
                     </p>
                 </div>
 
-                {/* g2-single-source-console D10：工具不走草稿，存檔處固定說明。 */}
-                <p
-                    role="note"
-                    className="pt-4 border-t text-sm text-amber-600"
-                    data-ccp-transfer-save-notice="true"
-                >
-                    {TRANSFER_SAVE_NOTICE}
-                </p>
+                {/* g2-single-source-console D10：工具不走草稿，存檔處固定說明。只給能存檔的
+                    人看（唯讀時沒有存檔這回事，review U14）；頁面的 Save 鈕以
+                    aria-describedby 指向它。 */}
+                {!readOnly && (
+                    <p
+                        id={TRANSFER_SAVE_NOTICE_ID}
+                        role="note"
+                        className="pt-4 border-t text-sm text-amber-600"
+                        data-ccp-transfer-save-notice="true"
+                    >
+                        {TRANSFER_SAVE_NOTICE}
+                    </p>
+                )}
             </CardContent>
         </Card>
     );

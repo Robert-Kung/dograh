@@ -29,6 +29,8 @@ import logger from '@/lib/logger';
 import { getNextNodeId, getRandomId } from "@/lib/utils";
 import { DEFAULT_WORKFLOW_CONFIGURATIONS, WorkflowConfigurations } from "@/types/workflow-configurations";
 
+import { normalizeLoadedNodes } from "../utils/loadVersion";
+
 // Pull a WorkflowError[] out of any validate-shaped payload — works whether
 // the body is the raw `{ is_valid, errors }` (validate success-with-errors)
 // or wrapped as `{ detail: { is_valid, errors } }` (HTTPException body for
@@ -69,16 +71,6 @@ function buildNewNode(
     };
 }
 
-// Look up the spec default for `allow_interrupt`. Used as a load-time
-// fallback for older saved workflows whose nodes lack the field.
-function specAllowInterrupt(
-    type: string,
-    bySpecName: Map<string, NodeSpec>,
-): boolean | undefined {
-    const prop = bySpecName.get(type)?.properties.find((p) => p.name === "allow_interrupt");
-    return prop?.default as boolean | undefined;
-}
-
 interface UseWorkflowStateProps {
     initialWorkflowName: string;
     workflowId: number;
@@ -94,6 +86,9 @@ interface UseWorkflowStateProps {
     initialTemplateContextVariables?: Record<string, string>;
     initialWorkflowConfigurations?: WorkflowConfigurations;
     user: { id: string; email?: string } | null;
+    /** customer-center-platform fork（g2 review U3）：編輯器內容已不是伺服器的目前版本
+     *  （回退／捨棄後重載失敗），任何存檔路徑（含 Cmd/Ctrl+S）都不得寫回。 */
+    saveBlocked?: boolean;
 }
 
 export const useWorkflowState = ({
@@ -103,6 +98,7 @@ export const useWorkflowState = ({
     initialTemplateContextVariables,
     initialWorkflowConfigurations,
     user,
+    saveBlocked = false,
 }: UseWorkflowStateProps) => {
     // customer-center-platform fork（母 repo W2d task 2.2c／2.2e）。
     //
@@ -167,20 +163,7 @@ export const useWorkflowState = ({
             : [];
 
         const initialNodes = initialFlow?.nodes?.length
-            ? initialFlow.nodes.map((node) => {
-                const fallbackAllowInterrupt = specAllowInterrupt(node.type, bySpecName) ?? false;
-                return {
-                    ...node,
-                    data: {
-                        ...node.data,
-                        invalid: false,
-                        allow_interrupt:
-                            node.data.allow_interrupt !== undefined
-                                ? node.data.allow_interrupt
-                                : fallbackAllowInterrupt,
-                    },
-                };
-            })
+            ? normalizeLoadedNodes(initialFlow.nodes, bySpecName)
             : fallbackStartNodes;
 
         initializeWorkflow(
@@ -321,7 +304,7 @@ export const useWorkflowState = ({
     const saveWorkflow = useCallback(async (updateWorkflowDefinition: boolean = true): Promise<{ versionNumber?: number; versionStatus?: string } | undefined> => {
         // customer-center-platform fork（母 repo W2d task 2.2c）：擋在源頭而不是只擋
         // Cmd+S 的 handler——這支還有其他未包裝的呼叫端，逐一補守門式會漏。
-        if (ccpReadOnly) {
+        if (ccpReadOnly || saveBlocked) {
             logger.warn('saveWorkflow suppressed: session is read-only');
             return;
         }
@@ -417,6 +400,7 @@ export const useWorkflowState = ({
         applyWorkflowErrors,
         specs,
         ccpReadOnly,
+        saveBlocked,
     ]);
 
     // Set up keyboard shortcut for save (Cmd/Ctrl + S).
@@ -494,7 +478,7 @@ export const useWorkflowState = ({
         // `guardedSaveWorkflow` 的存檔路徑。2.2e 只點名 `saveWorkflowConfigurations`，
         // 另兩支是同一形狀（同一個 PUT、同樣不在 `WorkflowProvider` 之內），同批納入。
         // 這是**兜底**——各頁的控制項本身由 3.5 依角色停用，走到這裡表示前面漏了。
-        if (ccpReadOnly) {
+        if (ccpReadOnly || saveBlocked) {
             logger.warn('saveTemplateContextVariables suppressed: session is read-only');
             return;
         }
@@ -516,7 +500,7 @@ export const useWorkflowState = ({
             logger.error(`Error saving template context variables: ${error}`);
             throw error;
         }
-    }, [workflowId, workflowName, user, setTemplateContextVariables, ccpReadOnly]);
+    }, [workflowId, workflowName, user, setTemplateContextVariables, ccpReadOnly, saveBlocked]);
 
     // Save workflow configurations
     const saveWorkflowConfigurations = useCallback(async (configurations: WorkflowConfigurations, newWorkflowName: string) => {
@@ -524,7 +508,7 @@ export const useWorkflowState = ({
         // `guardedSaveWorkflow` 的存檔路徑。2.2e 只點名 `saveWorkflowConfigurations`，
         // 另兩支是同一形狀（同一個 PUT、同樣不在 `WorkflowProvider` 之內），同批納入。
         // 這是**兜底**——各頁的控制項本身由 3.5 依角色停用，走到這裡表示前面漏了。
-        if (ccpReadOnly) {
+        if (ccpReadOnly || saveBlocked) {
             logger.warn('saveWorkflowConfigurations suppressed: session is read-only');
             return;
         }
@@ -570,7 +554,7 @@ export const useWorkflowState = ({
             logger.error(`Error saving workflow configurations: ${error}`);
             throw error;
         }
-    }, [workflowId, user, setWorkflowConfigurations, ccpReadOnly]);
+    }, [workflowId, user, setWorkflowConfigurations, ccpReadOnly, saveBlocked]);
 
     // Save dictionary
     const saveDictionary = useCallback(async (newDictionary: string) => {

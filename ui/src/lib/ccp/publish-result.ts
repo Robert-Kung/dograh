@@ -46,6 +46,27 @@ const NO_REASON = '伺服器沒有附上原因。請重新整理頁面後再試�
 const NO_VALIDATION_MESSAGE = '有一項驗證錯誤沒有附上說明，請看頁首的錯誤清單。';
 const CONNECTION_FAILED = '無法連線到伺服器，請確認網路連線後再試一次。';
 
+/** 409（草稿或版本已被其他操作變更）時附加的提示；發布、回退、捨棄共用。 */
+export const STALE_HINT = '版本狀態可能已被其他人變更，版本清單已重新整理，請確認後再試。';
+
+/**
+ * 工作流驗證錯誤的措辭。發布失敗時錯誤清單會標到頁首，所以預設句指向頁首；
+ * 回退與捨棄不填頁首清單（驗的是別的版本），由呼叫端給自己的措辭（review U8）。
+ */
+export interface FailureWording {
+    /** 一項驗證錯誤沒有附說明時的替代句。 */
+    emptyValidationItem: string;
+    /** 超過 `MAX_ITEMS` 時的尾句。 */
+    extraTail: (extra: number) => string;
+    /** 有驗證錯誤時置於清單前的一句（例如「v2 的內容不符合現行規則，共 3 項」）。 */
+    validationLead?: (total: number) => string;
+}
+
+export const HEADER_LIST_WORDING: FailureWording = {
+    emptyValidationItem: NO_VALIDATION_MESSAGE,
+    extraTail: (extra) => `另有 ${extra} 項，請看頁首的錯誤清單`,
+};
+
 /** SDK 回應中本檔用得到的部分。 */
 export interface WriteResponse {
     data?: unknown;
@@ -107,7 +128,10 @@ function serverMessage(error: unknown): string {
 }
 
 /** 純函式：一次寫入的回應 → 該怎麼呈現。 */
-export function writeOutcome(response: WriteResponse): WriteOutcome {
+export function writeOutcome(
+    response: WriteResponse,
+    wording: FailureWording = HEADER_LIST_WORDING,
+): WriteOutcome {
     if (!response.error) return { ok: true, data: response.data };
     const error = response.error;
     if (response.network) {
@@ -123,7 +147,7 @@ export function writeOutcome(response: WriteResponse): WriteOutcome {
         const items = workflowErrors
             .slice(0, MAX_ITEMS)
             .map((e) => plainText(maskServerText(plainText(e.message, Number.MAX_SAFE_INTEGER)), MAX_ITEM_LENGTH))
-            .map((t) => t || NO_VALIDATION_MESSAGE);
+            .map((t) => t || wording.emptyValidationItem);
         return {
             ok: false,
             fromGateway: false,
@@ -141,13 +165,20 @@ export function writeOutcome(response: WriteResponse): WriteOutcome {
     };
 }
 
-function failureDescription(items: string[], extra: number): ReactNode {
+function failureDescription(
+    outcome: Extract<WriteOutcome, { ok: false }>,
+    wording: FailureWording,
+): ReactNode {
+    const total = outcome.workflowErrors.length;
     return createElement(
         Fragment,
         null,
-        ...items.map((text, i) => createElement('p', { key: i }, text)),
-        extra > 0
-            ? createElement('p', { key: 'extra' }, `另有 ${extra} 項，請看頁首的錯誤清單`)
+        total > 0 && wording.validationLead
+            ? createElement('p', { key: 'lead' }, wording.validationLead(total))
+            : null,
+        ...outcome.items.map((text, i) => createElement('p', { key: i }, text)),
+        outcome.extra > 0
+            ? createElement('p', { key: 'extra' }, wording.extraTail(outcome.extra))
             : null,
     );
 }
@@ -167,6 +198,7 @@ export function presentFailure(
     outcome: Extract<WriteOutcome, { ok: false }>,
     title: string,
     id: string,
+    wording: FailureWording = HEADER_LIST_WORDING,
 ) {
     if (outcome.fromGateway) {
         console.warn(`[ccp] ${title}：閘門拒絕，說明由 403 兜底呈現（${id}）`);
@@ -174,7 +206,7 @@ export function presentFailure(
     }
     toast.error(title, {
         id,
-        description: failureDescription(outcome.items, outcome.extra),
+        description: failureDescription(outcome, wording),
         duration: FAILURE_DURATION_MS,
     });
 }
@@ -185,6 +217,10 @@ export interface RunPublishOptions {
     toast: ToastLike;
     onPublished: () => void;
     onPublishFailed?: (errors: WorkflowError[]) => void;
+    /** 409（帶的草稿編號已不是伺服器的草稿）：呼叫端重讀目前版本（g2 review G4）。 */
+    onStale?: () => void;
+    /** 成功提示的說明（例如發布一併套用的轉接工具欄位，g2 review G11）。 */
+    successDescription?: (data: unknown) => string | undefined;
 }
 
 export async function runPublish({
@@ -193,15 +229,26 @@ export async function runPublish({
     toast,
     onPublished,
     onPublishFailed,
+    onStale,
+    successDescription,
 }: RunPublishOptions): Promise<void> {
-    const outcome = writeOutcome(await settle(publish));
+    const response = await settle(publish);
+    const outcome = writeOutcome(response);
     if (outcome.ok) {
-        toast.success('工作流已發布');
+        const description = successDescription?.(outcome.data);
+        toast.success('工作流已發布', description ? { description } : undefined);
         onPublished();
         return;
     }
-    presentFailure(toast, outcome, '發布失敗', `ccp-publish-failed:${workflowId}`);
+    const stale = !outcome.fromGateway && response.response?.status === 409;
+    presentFailure(
+        toast,
+        stale && onStale ? { ...outcome, items: [...outcome.items, STALE_HINT] } : outcome,
+        '發布失敗',
+        `ccp-publish-failed:${workflowId}`,
+    );
     if (outcome.workflowErrors.length > 0) onPublishFailed?.(outcome.workflowErrors);
+    if (stale) onStale?.();
 }
 
 export interface RunDuplicateOptions {

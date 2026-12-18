@@ -52,6 +52,8 @@ const meta: VersionMeta = {
         { definition_id: 31, version_number: 1, status: "archived", snapshot_origin: "rollback", snapshot_tool_uuid: "t-1", differing_fields: [] },
         { definition_id: 30, version_number: 0, status: "archived", snapshot_origin: "none", snapshot_tool_uuid: null, differing_fields: null },
     ],
+    draft_has_attached_tool_config: false,
+    draft_attached_tool_fields: [],
 };
 
 const access = {
@@ -75,6 +77,7 @@ function render(a: CcpAccess, m: VersionMeta | null = meta): string {
             onLoadMore={() => {}}
             access={a}
             meta={m}
+            isDirty={false}
             onRollback={async () => {}}
             onDiscardDraft={async () => {}}
         />,
@@ -145,6 +148,20 @@ check("backfill mark only on the backfilled version, for every role", () => {
         const v2 = html.split('data-ccp-version-row="2"')[1].split("data-ccp-version-row=")[0];
         assert.ok(v2.includes(BACKFILL_SNAPSHOT_MARK), "mark not on v2");
     }
+});
+
+check("rollback is not offered on a row whose meta did not load (U9)", () => {
+    const partial: VersionMeta = { ...meta, versions: meta.versions.filter((r) => r.definition_id !== 31) };
+    assert.deepEqual(actionsByRow(render(access.implementer, partial)).v1, []);
+});
+
+check("action buttons name their version; the active row is aria-current (U12)", () => {
+    const html = render(access.implementer);
+    assert.ok(html.includes(`aria-label="${ROLLBACK_LABEL} v2"`), "rollback label without version");
+    assert.ok(html.includes(`aria-label="${DISCARD_LABEL} v6"`), "discard label without version");
+    assert.equal((html.match(/aria-current="true"/g) ?? []).length, 1);
+    const v6 = html.split('data-ccp-version-row="6"')[1].split("data-ccp-version-row=")[0];
+    assert.ok(v6.includes('aria-current="true"'), "aria-current not on the active v6 row");
 });
 
 check("no button nested inside the row's select button", () => {

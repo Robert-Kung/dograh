@@ -22,7 +22,7 @@ import { useOnboarding } from '@/context/OnboardingContext';
 // customer-center-platform fork（母 repo W2d task 2.2）：app 層唯讀訊號。
 import { useCcpAccess, useCcpReadOnly } from '@/lib/ccp/access';
 // customer-center-platform fork（g2-single-source-console D10）：版本回退與捨棄草稿。
-import { loadVersionMeta, mergeVersionMeta, rollbackQuery, runDiscard, runRollback, type VersionMeta } from '@/lib/ccp/versioning';
+import { loadVersionMeta, mergeVersionMeta, type PublishTarget, RELOAD_FAILED_NOTICE, rollbackQuery, runDiscard, runRollback, type VersionMeta } from '@/lib/ccp/versioning';
 import { WorkflowConfigurations } from '@/types/workflow-configurations';
 
 import AddNodePanel from "../../../components/flow/AddNodePanel";
@@ -37,12 +37,18 @@ import { WorkflowProvider } from "./contexts/WorkflowContext";
 import { useWorkflowState } from "./hooks/useWorkflowState";
 import { useWorkflowStore } from './stores/workflowStore';
 import { layoutNodes } from './utils/layoutNodes';
+import { loadVersionIntoStore } from './utils/loadVersion';
 
 const edgeTypes = {
     custom: CustomEdge,
 };
 
 const VERSIONS_PAGE_SIZE = 10;
+
+/** 版本清單第一頁的讀取結果：`ok:false`＝清單或連線失敗（g2 review U3）。 */
+type FetchVersionsResult =
+    | { ok: true; current: WorkflowVersion | undefined; meta: VersionMeta | null }
+    | { ok: false };
 
 interface RenderWorkflowProps {
     initialWorkflowName: string;
@@ -80,7 +86,7 @@ function RenderWorkflow({
     user,
 }: RenderWorkflowProps) {
     const router = useRouter();
-    const { specs } = useNodeSpecs();
+    const { specs, bySpecName } = useNodeSpecs();
     const { hasCompletedAction } = useOnboarding();
     const [isPhoneCallDialogOpen, setIsPhoneCallDialogOpen] = useState(false);
     const [isVersionPanelOpen, setIsVersionPanelOpen] = useState(false);
@@ -102,6 +108,9 @@ function RenderWorkflow({
     const [tools, setTools] = useState<ToolResponse[] | undefined>(undefined);
     const [recordings, setRecordings] = useState<RecordingResponseSchema[]>([]);
     const [activeRuntimeNodeId, setActiveRuntimeNodeId] = useState<string | null>(null);
+    // customer-center-platform fork（g2 review U3）：回退／捨棄後未能載入新版本——
+    // 編輯器內容已不是伺服器的目前版本，所有存檔路徑停用，直到重新整理頁面。
+    const [editorStale, setEditorStale] = useState(false);
 
     const {
         rfInstance,
@@ -132,6 +141,7 @@ function RenderWorkflow({
         initialTemplateContextVariables,
         initialWorkflowConfigurations,
         user,
+        saveBlocked: editorStale,
     });
 
     // Single generic component for every node type. Seed with core node types
@@ -163,10 +173,9 @@ function RenderWorkflow({
             query: { limit: VERSIONS_PAGE_SIZE, offset },
         })), [workflowId]);
 
-    const fetchVersions = useCallback(async (force = false): Promise<WorkflowVersion | undefined> => {
-        if (versionsFetched.current && !force) return undefined;
+    const fetchVersions = useCallback(async (force = false): Promise<FetchVersionsResult> => {
+        if (versionsFetched.current && !force) return { ok: true, current: undefined, meta: null };
         setVersionsLoading(true);
-        let current: WorkflowVersion | undefined;
         try {
             const [response, meta] = await Promise.all([
                 getWorkflowVersionsApiV1WorkflowWorkflowIdVersionsGet({
@@ -177,23 +186,27 @@ function RenderWorkflow({
             ]);
             setVersionMeta(meta);
             const data = response.data as WorkflowVersion[] | undefined;
-            if (data) {
-                setVersions(data);
-                setVersionsHasMore(data.length === VERSIONS_PAGE_SIZE);
-                // Set active version to draft if exists, else published.
-                // Both live on the newest page so the first fetch always sees them.
-                current = data.find((v) => v.status === "draft") ?? data.find((v) => v.status === "published");
-                if (current) {
-                    setActiveVersionId(current.id);
-                    setCurrentVersionNumber(current.version_number);
-                    setCurrentVersionStatus(current.status);
-                }
+            // customer-center-platform fork（g2 review U3）：SDK 遇錯不 throw，清單
+            // 取不到要回報失敗，不能當成「沒有目前版本」。
+            if (response.error || !data) return { ok: false };
+            setVersions(data);
+            setVersionsHasMore(data.length === VERSIONS_PAGE_SIZE);
+            // Set active version to draft if exists, else published.
+            // Both live on the newest page so the first fetch always sees them.
+            const current = data.find((v) => v.status === "draft") ?? data.find((v) => v.status === "published");
+            if (current) {
+                setActiveVersionId(current.id);
+                setCurrentVersionNumber(current.version_number);
+                setCurrentVersionStatus(current.status);
             }
             versionsFetched.current = true;
+            return { ok: true, current, meta };
+        } catch (error) {
+            console.error('Failed to fetch workflow versions:', error);
+            return { ok: false };
         } finally {
             setVersionsLoading(false);
         }
-        return current;
     }, [workflowId, fetchVersionMeta]);
 
     const handleLoadMoreVersions = useCallback(async () => {
@@ -220,8 +233,15 @@ function RenderWorkflow({
 
     const handleOpenVersionPanel = useCallback(() => {
         setIsVersionPanelOpen(true);
-        fetchVersions();
-    }, [fetchVersions]);
+        void fetchVersions().then((result) => {
+            if (!result.ok) {
+                toast.error('版本清單載入失敗', {
+                    id: `ccp-versions-load-failed:${workflowId}`,
+                    description: '請稍後再開一次版本面板。',
+                });
+            }
+        });
+    }, [fetchVersions, workflowId]);
 
     const handleSelectVersion = useCallback((version: WorkflowVersion) => {
         setActiveVersionId(version.id);
@@ -265,7 +285,7 @@ function RenderWorkflow({
     // 測試器的「先回草稿」提示），那些文案對唯讀角色講不通。
     const ccpReadOnly = useCcpReadOnly();
     const ccpAccess = useCcpAccess();
-    const isReadOnly = ccpReadOnly || isViewingHistoricalVersion;
+    const isReadOnly = ccpReadOnly || isViewingHistoricalVersion || editorStale;
 
     useEffect(() => {
         if (!isViewingHistoricalVersion) {
@@ -317,22 +337,31 @@ function RenderWorkflow({
     }, [fetchVersions]);
 
     // customer-center-platform fork（g2-single-source-console D10）：回退與捨棄成功後，
-    // 伺服器端的目前版本已換成已發布版（workflows 表三欄也還原），編輯器跟著載入它：
-    // 節點圖、設定、範本變數、字典一併換掉，免得之後存檔把舊草稿的值寫回去。
+    // 伺服器端的目前版本已換成已發布版（workflows 表三欄也還原），編輯器跟著載入它。
+    // 一次重設 store（review G12／G13）：undo 歷史、錯誤標示、設定（沒有時用預設）、
+    // 字典、範本變數都換成新版本的，節點正規化與首次載入相同——否則 Ctrl+Z 會叫回
+    // 已捨棄的草稿，存檔時把舊值寫回去。載入不了就停用存檔並持久提示（review U3）。
     const reloadCurrentVersion = useCallback(async () => {
-        const current = await fetchVersions(true);
-        if (!current) return;
-        setNodes((current.workflow_json.nodes ?? []) as FlowNode[]);
-        setEdges((current.workflow_json.edges ?? []) as FlowEdge[]);
-        const store = useWorkflowStore.getState();
-        if (current.workflow_configurations) {
-            const configurations = current.workflow_configurations as WorkflowConfigurations;
-            store.setWorkflowConfigurations(configurations);
-            store.setDictionary(configurations.dictionary ?? '');
+        const result = await fetchVersions(true);
+        if (!result.ok || !result.current) {
+            setEditorStale(true);
+            toast.error(RELOAD_FAILED_NOTICE, {
+                id: `ccp-reload-failed:${workflowId}`,
+                duration: Infinity,
+            });
+            return;
         }
-        store.setTemplateContextVariables(current.template_context_variables ?? {});
-        setIsDirty(false);
-    }, [fetchVersions, setNodes, setEdges, setIsDirty]);
+        loadVersionIntoStore(useWorkflowStore.getState(), workflowId, result.current, bySpecName);
+        setEditorStale(false);
+    }, [fetchVersions, workflowId, bySpecName]);
+
+    // 發布前向伺服器確認編輯器載入的草稿仍是目前草稿，並取得附帶工具設定的揭露（G4／G11）。
+    const resolvePublishTarget = useCallback(async (): Promise<PublishTarget | null> => {
+        const result = await fetchVersions(true);
+        return result.ok ? { current: result.current, meta: result.meta } : null;
+    }, [fetchVersions]);
+
+    const handlePublishStale = useCallback(() => { void reloadCurrentVersion(); }, [reloadCurrentVersion]);
 
     const handleRollback = useCallback((version: WorkflowVersion) => runRollback({
         workflowId,
@@ -604,6 +633,9 @@ function RenderWorkflow({
                     isViewingHistoricalVersion={isViewingHistoricalVersion}
                     onBackToDraft={handleBackToDraft}
                     hasDraft={hasDraft}
+                    loadedVersionNumber={currentVersionNumber}
+                    resolvePublishTarget={resolvePublishTarget}
+                    onPublishStale={handlePublishStale}
                     onPublished={handlePublished}
                     onPublishFailed={applyWorkflowErrors}
                     renameWorkflow={renameWorkflow}
@@ -819,6 +851,7 @@ function RenderWorkflow({
                     onLoadMore={handleLoadMoreVersions}
                     access={ccpAccess}
                     meta={versionMeta}
+                    isDirty={isDirty}
                     onRollback={handleRollback}
                     onDiscardDraft={handleDiscardDraft}
                 />
