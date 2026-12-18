@@ -734,11 +734,12 @@ def transfer_host_refs(config: Any) -> list[HostRef]:
     return [HostRef("轉接工具設定的 audioRecordingId", RECORDING_PK, str(value))]
 
 
-async def _missing_recordings(
+async def _missing_host_material(
     session, organization_id: int, refs: list[HostRef]
 ) -> list[str]:
-    """``where`` of every recording reference with no active recording of the
-    organization behind it (C4: a missing recording is a silent turn)."""
+    """``where`` of every recording or document reference with no active row of
+    the organization behind it (C4: a missing recording is a silent turn; the
+    knowledge base only retrieves the organization's active documents)."""
     pks = {r.value for r in refs if r.kind == RECORDING_PK and r.value.isdigit()}
     ids = {r.value for r in refs if r.kind == RECORDING_ID and r.value}
     found_pks: set[str] = set()
@@ -761,11 +762,26 @@ async def _missing_recordings(
             {"o": organization_id, "i": sorted(ids)},
         )
         found_ids = {r.recording_id for r in rows}
-    found = {RECORDING_PK: found_pks, RECORDING_ID: found_ids}
+    documents = {r.value for r in refs if r.kind == DOCUMENT and r.value}
+    found_documents: set[str] = set()
+    if documents:
+        rows = await session.execute(
+            text(
+                "SELECT document_uuid FROM knowledge_base_documents WHERE"
+                " organization_id = :o AND is_active AND document_uuid = ANY(:u)"
+            ),
+            {"o": organization_id, "u": sorted(documents)},
+        )
+        found_documents = {r.document_uuid for r in rows}
+    found = {
+        RECORDING_PK: found_pks,
+        RECORDING_ID: found_ids,
+        DOCUMENT: found_documents,
+    }
     missing = [
-        f"{ref.where} 指向的錄音不存在於本組織"
+        f"{ref.where} 指向的{'文件' if ref.kind == DOCUMENT else '錄音'}不存在於本組織"
         for ref in refs
-        if ref.kind in found and ref.value not in found[ref.kind]
+        if ref.value not in found[ref.kind]
     ]
     return list(dict.fromkeys(missing))
 
@@ -884,9 +900,9 @@ async def rollback(
         refs = host_refs(_json(target.workflow_json))
         if restore is not None:
             refs += transfer_host_refs(restore)
-        missing = await _missing_recordings(session, organization_id, refs)
+        missing = await _missing_host_material(session, organization_id, refs)
         if missing:
-            raise Invalid("目標版本引用的錄音已不存在", missing)
+            raise Invalid("目標版本引用的錄音或文件已不存在", missing)
 
         overwritten: list[str] = []
         override: tuple[str, dict] | None = None

@@ -237,6 +237,20 @@ class World:
             await s.commit()
         return pk
 
+    async def document(self, org: Org, document_uuid: str) -> None:
+        """An active knowledge-base document of the organization."""
+        async with self.maker() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO knowledge_base_documents (document_uuid,"
+                    " organization_id, filename, total_chunks, docling_metadata,"
+                    " custom_metadata, created_by, created_at, is_active) VALUES"
+                    " (:u, :o, 'faq.pdf', 0, '{}', '{}', :by, now(), true)"
+                ),
+                {"u": document_uuid, "o": org.id, "by": org.user_id},
+            )
+            await s.commit()
+
     async def execute(self, sql: str, **params) -> None:
         async with self.maker() as s:
             await s.execute(text(sql), params)
@@ -279,6 +293,7 @@ class World:
                     " (SELECT id FROM workflows WHERE organization_id = ANY(:o))"
                 ),
                 "DELETE FROM workflow_recordings WHERE organization_id = ANY(:o)",
+                "DELETE FROM knowledge_base_documents WHERE organization_id = ANY(:o)",
                 "DELETE FROM workflows WHERE organization_id = ANY(:o)",
                 "DELETE FROM tools WHERE organization_id = ANY(:o)",
                 "DELETE FROM ccp_tenants WHERE organization_id = ANY(:o)",

@@ -741,10 +741,60 @@ async def test_rollback_target_whose_recording_was_deleted_is_422(
 
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]
-    assert detail["message"] == "目標版本引用的錄音已不存在"
+    assert detail["message"] == "目標版本引用的錄音或文件已不存在"
     field = "greeting_recording_id" if where == "greeting" else "RECORDING_ID:"
     assert any("reception" in p and field in p for p in detail["problems"])
     assert await _state(world, wf, org.tools["transfer"]) == before
+
+
+DOC_A = "00000000-0000-4000-8000-0000000000d1"
+
+
+@pytest.mark.parametrize("case", ["soft_deleted", "other_org"])
+async def test_rollback_target_whose_document_is_not_active_here_is_422(
+    world, published3, case
+):
+    # PR #60 codex review: knowledge-base retrieval only reads active documents
+    # of the organization, so a rollback must not publish a stale reference.
+    org, wf, _v2, _v3 = published3
+    if case == "other_org":
+        other = await world.org(transfer=False, kb=False)
+        await world.document(other, DOC_A)
+    else:
+        await world.document(org, DOC_A)
+    graph = reception(org.tools["transfer"], org.tools["kb"])
+    graph["nodes"][0]["data"]["document_uuids"] = [DOC_A]
+    target = await _archived_version(world, wf, graph)
+    if case == "soft_deleted":
+        await world.execute(
+            "UPDATE knowledge_base_documents SET is_active = false"
+            " WHERE document_uuid = :u",
+            u=DOC_A,
+        )
+    before = await _state(world, wf, org.tools["transfer"])
+
+    response = await _rollback(org, wf, target)
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["message"] == "目標版本引用的錄音或文件已不存在"
+    assert any(
+        "reception" in p and "document_uuids" in p and "文件" in p
+        for p in detail["problems"]
+    ), detail["problems"]
+    assert await _state(world, wf, org.tools["transfer"]) == before
+
+
+async def test_rollback_target_whose_document_is_active_succeeds(world, published3):
+    org, wf, _v2, _v3 = published3
+    await world.document(org, DOC_A)
+    graph = reception(org.tools["transfer"], org.tools["kb"])
+    graph["nodes"][0]["data"]["document_uuids"] = [DOC_A]
+    target = await _archived_version(world, wf, graph)
+
+    response = await _rollback(org, wf, target)
+
+    assert response.status_code == 200, response.text
 
 
 async def test_rollback_target_whose_recording_exists_succeeds(world, published3):
