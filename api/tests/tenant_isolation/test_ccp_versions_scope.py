@@ -8,6 +8,14 @@ caller's selected organization: another organization's workflow is 404.
 
 Committed data (``support/ccp_versions_world.py``); every request below is a
 cross-organization attempt and must leave the other organization untouched.
+
+The shared validator (``support/platform_artifacts.py``) is deliberately
+**absent** here: the organization check comes before admission on every
+route, so these run identically in this fork's CI and in the platform sidecar,
+and a request that slipped past the check would reach admission and answer
+503, not 404. Only the first tenant's import of a foreign workflow needs a
+real export file, hence the validator; that one test skips without it, and
+the route inventory cites the second-tenant import instead.
 """
 
 from __future__ import annotations
@@ -23,16 +31,15 @@ from api.services.ccp import admission as adm
 from api.tests.support.ccp_versions_world import World, client_for
 from api.tests.support.platform_artifacts import requires_ccp_validator, validator_env
 
-pytestmark = requires_ccp_validator
-
 INTERNAL = "/api/v1/internal/ccp-versions/workflows"
 SECRET = "test-ccp-versions-secret-0123456789abcdef"
+#: Read before ``pair`` points the validator env var at an absent file.
+REAL_VALIDATOR_ENV = validator_env()
 
 
 @pytest.fixture
-async def pair(test_engine, monkeypatch):
-    for key, value in validator_env().items():
-        monkeypatch.setenv(key, value)
+async def pair(test_engine, monkeypatch, tmp_path):
+    monkeypatch.setenv(adm.VALIDATOR_ENV, str(tmp_path / "absent_validator.py"))
     monkeypatch.setenv("CCP_VERSIONS_SECRET", SECRET)
     adm.reset_cache()
     maker = async_sessionmaker(bind=test_engine, expire_on_commit=False)
@@ -48,6 +55,15 @@ async def pair(test_engine, monkeypatch):
     yield world, first, first_wf, second, second_wf
     await world.cleanup()
     adm.reset_cache()
+
+
+@pytest.fixture
+def validated_pair(pair, monkeypatch):
+    """``pair`` with the real shared validator (platform sidecar only)."""
+    for key, value in REAL_VALIDATOR_ENV.items():
+        monkeypatch.setenv(key, value)
+    adm.reset_cache()
+    return pair
 
 
 @asynccontextmanager
@@ -183,8 +199,28 @@ async def test_rollback_of_another_organizations_workflow_is_not_found(pair):
     )
 
 
-async def test_import_into_another_organizations_workflow_is_not_found(pair):
-    world, first, first_wf, second, second_wf = pair
+async def test_import_by_a_second_tenant_is_not_found(pair):
+    world, _first, _first_wf, second, second_wf = pair
+    async with _client() as c:
+        response = await c.post(
+            f"{INTERNAL}/{second_wf}/import",
+            json={"format": "ccp-workflow-export/1"},
+            headers=_internal(second.id),
+        )
+    assert response.status_code == 404
+    statuses = await world.rows(
+        "SELECT status FROM workflow_definitions WHERE workflow_id = :w",
+        w=second_wf,
+    )
+    assert [r.status for r in statuses] == ["published"]
+    await _untouched(world, second_wf)
+
+
+@requires_ccp_validator
+async def test_import_into_another_organizations_workflow_is_not_found(
+    validated_pair,
+):
+    world, first, first_wf, second, second_wf = validated_pair
     async with _client() as c:
         document = (
             await c.get(f"{INTERNAL}/{first_wf}/export", headers=_internal(first.id))

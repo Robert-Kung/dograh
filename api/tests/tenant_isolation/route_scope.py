@@ -43,7 +43,7 @@ ORG_SCOPED: dict[str, tuple[str, ...]] = {
         "tests/tenant_isolation/test_ccp_versions_scope.py::test_export_of_another_organizations_workflow_is_not_found",
     ),
     "POST /api/v1/internal/ccp-versions/workflows/{workflow_id}/import": (
-        "tests/tenant_isolation/test_ccp_versions_scope.py::test_import_into_another_organizations_workflow_is_not_found",
+        "tests/tenant_isolation/test_ccp_versions_scope.py::test_import_by_a_second_tenant_is_not_found",
     ),
     "GET /api/v1/internal/ccp-versions/workflows/{workflow_id}/released": (
         "tests/tenant_isolation/test_ccp_versions_scope.py::test_released_of_another_organizations_workflow_is_not_found",
