@@ -7006,6 +7006,14 @@ export type VersionMetaResponse = {
      * Versions
      */
     versions: Array<VersionMetaItem>;
+    /**
+     * Draft Has Attached Tool Config
+     */
+    draft_has_attached_tool_config: boolean;
+    /**
+     * Draft Attached Tool Fields
+     */
+    draft_attached_tool_fields: Array<string>;
 };
 
 /**

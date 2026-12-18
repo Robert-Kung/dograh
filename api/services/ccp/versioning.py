@@ -20,6 +20,7 @@ rule of its own beyond the lifecycle preconditions in the design.
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import hashlib
 import hmac
@@ -1681,6 +1682,11 @@ class VersionMeta:
     #: tool (released version or the live columns); None without one tool.
     transfer_tool_workflow_count: int | None
     versions: list[VersionMetaRow]
+    #: The draft carries a transfer config that its publish applies (G11).
+    draft_has_attached_tool_config: bool = False
+    #: Speech-layer field names that publish would change on the managed tool
+    #: (the attached config's own fields when there is no single such tool).
+    draft_attached_tool_fields: list[str] = dataclasses.field(default_factory=list)
 
 
 async def _referencing_workflow_count(
@@ -1762,6 +1768,19 @@ async def version_meta(
                 {"w": workflow_id},
             )
         ).scalar_one_or_none()
+        attached = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT config FROM ccp_draft_tool_configs "
+                        "WHERE definition_id = :d"
+                    ),
+                    {"d": draft},
+                )
+            ).one_or_none()
+            if draft is not None
+            else None
+        )
         tools = (
             await session.execute(
                 text(
@@ -1780,6 +1799,15 @@ async def version_meta(
             else None
         )
     live = _tool_config(managed) if managed is not None else None
+    attached_fields: list[str] = []
+    if attached is not None:
+        attached_config = _json(attached.config)
+        attached_config = attached_config if isinstance(attached_config, dict) else {}
+        attached_fields = (
+            changed_fields(live, attached_config)
+            if live is not None
+            else sorted(_speech_layer_lenient(attached_config))
+        )
     versions = []
     for r in rows:
         snap = snapshots.get(r.id)
@@ -1802,4 +1830,6 @@ async def version_meta(
         transfer_tool_uuid=managed.tool_uuid if managed is not None else None,
         transfer_tool_workflow_count=count,
         versions=versions,
+        draft_has_attached_tool_config=attached is not None,
+        draft_attached_tool_fields=attached_fields,
     )

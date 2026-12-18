@@ -1429,8 +1429,9 @@ export const releasedVersionApiV1InternalCcpVersionsWorkflowsWorkflowIdReleasedG
  *
  * Snapshot metadata per version, paged like ``/workflow/{id}/versions``
  * (D10): snapshot origin, the current draft, the speech-layer field names
- * where a snapshot differs from the live transfer tool, and how many
- * workflows share that tool. Names only, never values.
+ * where a snapshot differs from the live transfer tool, how many
+ * workflows share that tool, and whether publishing the draft also applies
+ * an attached transfer config (G11). Names only, never values.
  */
 export const getVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGet = <ThrowOnError extends boolean = false>(options: Options<GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetData, ThrowOnError>) => (options.client ?? client).get<GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetResponses, GetVersionMetaApiV1CcpWorkflowsWorkflowIdVersionMetaGetErrors, ThrowOnError>({ url: '/api/v1/ccp/workflows/{workflow_id}/version-meta', ...options });
 

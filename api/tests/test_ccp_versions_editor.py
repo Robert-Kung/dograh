@@ -21,6 +21,7 @@ from api.services.ccp import versioning as ver
 from api.services.pipecat import transfer_call_config as tcc
 from api.tests.support.ccp_versions_world import (
     DB_TRANSFER_CONFIG,
+    TRANSFER_SPEECH,
     World,
     client_for,
     reception,
@@ -100,6 +101,37 @@ async def test_version_meta_reports_origins_draft_and_differing_field_names(
     # Names only: neither the old nor the live value is in the answer.
     assert "存檔即生效的新話術" not in response.text
     assert DB_TRANSFER_CONFIG["customMessage"] not in response.text
+
+
+async def test_version_meta_discloses_a_draft_attached_tool_config(world, history):
+    """G11: the editor must be able to say a publish will also apply the
+    attached transfer config, and which fields it changes (names only)."""
+    org, wf, draft = history
+    async with client_for(org.user_id, org.id) as c:
+        before = (await c.get(f"{BASE}/{wf}/version-meta")).json()
+    assert before["draft_has_attached_tool_config"] is False
+    assert before["draft_attached_tool_fields"] == []
+
+    attached = {**TRANSFER_SPEECH, "customMessage": "附帶的話術", "timeout": 41}
+    await world.attach(draft, attached)
+    async with client_for(org.user_id, org.id) as c:
+        response = await c.get(f"{BASE}/{wf}/version-meta")
+    body = response.json()
+    assert body["draft_has_attached_tool_config"] is True
+    assert body["draft_attached_tool_fields"] == ["customMessage", "timeout"]
+    assert "附帶的話術" not in response.text
+
+
+async def test_upstream_publish_answers_the_overwritten_tool_fields(world, history):
+    """G11: the upstream publish route keeps ``overwritten_tool_fields``."""
+    org, wf, draft = history
+    await world.attach(draft, {**TRANSFER_SPEECH, "customMessage": "附帶的話術"})
+    async with client_for(org.user_id, org.id) as c:
+        response = await c.post(
+            f"/api/v1/workflow/{wf}/publish", params={"expected_draft_id": draft}
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["overwritten_tool_fields"] == ["customMessage"]
 
 
 async def test_version_meta_pages_like_versions(world, history):

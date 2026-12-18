@@ -237,6 +237,9 @@ class VersionMetaResponse(BaseModel):
     transfer_tool_uuid: str | None
     transfer_tool_workflow_count: int | None
     versions: list[VersionMetaItem]
+    #: G11: publishing the draft also applies a transfer config; field names.
+    draft_has_attached_tool_config: bool
+    draft_attached_tool_fields: list[str]
 
 
 @router.get("/{workflow_id}/version-meta")
@@ -248,8 +251,9 @@ async def get_version_meta(
 ) -> VersionMetaResponse:
     """Snapshot metadata per version, paged like ``/workflow/{id}/versions``
     (D10): snapshot origin, the current draft, the speech-layer field names
-    where a snapshot differs from the live transfer tool, and how many
-    workflows share that tool. Names only, never values."""
+    where a snapshot differs from the live transfer tool, how many
+    workflows share that tool, and whether publishing the draft also applies
+    an attached transfer config (G11). Names only, never values."""
     try:
         meta = await ver.version_meta(
             workflow_id, user.selected_organization_id, limit=limit, offset=offset
@@ -261,6 +265,8 @@ async def get_version_meta(
         transfer_tool_uuid=meta.transfer_tool_uuid,
         transfer_tool_workflow_count=meta.transfer_tool_workflow_count,
         versions=[VersionMetaItem(**vars(row)) for row in meta.versions],
+        draft_has_attached_tool_config=meta.draft_has_attached_tool_config,
+        draft_attached_tool_fields=meta.draft_attached_tool_fields,
     )
 
 

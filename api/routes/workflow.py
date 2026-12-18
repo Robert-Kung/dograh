@@ -866,6 +866,8 @@ async def publish_workflow(
         "version_number": published.version_number,
         "status": published.status,
         "published_at": published.published_at,
+        # ccp g2 G11: transfer-tool fields the attached config overwrote.
+        "overwritten_tool_fields": published.overwritten_tool_fields,
     }
 
 
