@@ -26,6 +26,7 @@ from api.services.pipecat.service_factory import (
     GEMINI_LLM_FIRST_CHUNK_TIMEOUT_SECS,
     GEMINI_STREAM_IDLE_TIMEOUT_SECS,
     MUSE_FALLBACK_USER_MESSAGE,
+    MUSE_LLM_HEDGE_AFTER_SECS,
     create_llm_service_from_provider,
     create_stt_service,
 )
@@ -137,6 +138,9 @@ def test_muse_llm_gets_minimal_reasoning_and_stream_timeouts():
     assert "verbosity" not in kwargs["settings"].extra
     assert kwargs["first_chunk_timeout_secs"] == GEMINI_LLM_FIRST_CHUNK_TIMEOUT_SECS
     assert kwargs["stream_idle_timeout_secs"] == GEMINI_STREAM_IDLE_TIMEOUT_SECS
+    # 3 秒沒有首 chunk 就補送一次；第二次至少有 2 秒可回應，總上限不變
+    assert kwargs["first_chunk_hedge_after_secs"] == MUSE_LLM_HEDGE_AFTER_SECS
+    assert MUSE_LLM_HEDGE_AFTER_SECS + 2 <= GEMINI_LLM_FIRST_CHUNK_TIMEOUT_SECS
     # Muse 拒收沒有 user／tool 的請求（開場只有 system）：factory 交一句固定的觸發語給 pipecat 補上
     assert kwargs["fallback_user_message"] == MUSE_FALLBACK_USER_MESSAGE
 
@@ -148,11 +152,22 @@ def test_other_openai_models_are_unchanged():
         )
     kwargs = mock_llm.call_args.kwargs
     assert "first_chunk_timeout_secs" not in kwargs
+    assert "first_chunk_hedge_after_secs" not in kwargs
     assert "fallback_user_message" not in kwargs
     assert (
         kwargs["settings"].extra in ({}, None)
         or "reasoning_effort" not in kwargs["settings"].extra
     )
+
+
+def test_gemini_llm_is_not_hedged():
+    with patch(
+        "api.services.pipecat.service_factory.DograhGoogleLLMService"
+    ) as mock_llm:
+        create_llm_service_from_provider(
+            ServiceProviders.GOOGLE.value, "gemini-3.8-flash", FAKE_KEY
+        )
+    assert "first_chunk_hedge_after_secs" not in mock_llm.call_args.kwargs
 
 
 def test_real_muse_stt_service_uses_only_the_given_key(monkeypatch):
