@@ -395,6 +395,13 @@ async def _muse_turn(monkeypatch, services, refer, replies, *, speak_after=0.0):
         base_url="https://api.meta.ai/v1",
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
+    # The first request in a process imports the SDK's chat resources, which on a
+    # slow machine outlasts the 0.4 s bound below; do it before the clock starts.
+    warm = httpx.MockTransport(lambda _: httpx.Response(200, json={}))
+    async with AsyncOpenAI(
+        api_key=FAKE_KEY, http_client=httpx.AsyncClient(transport=warm)
+    ) as client:
+        await client.chat.completions.create(model="m", messages=[])
     # Same order as the factory's 3 s < 6 s < bot_silence 8 s, scaled down.
     llm._first_chunk_hedge_after_secs = 0.1
     llm._first_chunk_timeout_secs = 0.4
