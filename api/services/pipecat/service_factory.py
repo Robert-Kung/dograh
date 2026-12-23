@@ -166,6 +166,12 @@ MUSE_API_HOST = "api.meta.ai"
 # 它是我們寫死的文字、不是來電者輸入（C6）；system 指示保留原角色與優先權。
 MUSE_FALLBACK_USER_MESSAGE = "（通話已接通，請依系統指示回應來電者）"
 
+# Muse LLM 等首 chunk 多久仍沒有回應就另送一次相同請求、先回應者勝出（首 chunk 前的斷線、
+# 5xx、短暫 429 也補送一次；muse-llm-first-chunk-retry）。總上限仍是
+# GEMINI_LLM_FIRST_CHUNK_TIMEOUT_SECS，補送後至少留 2 秒給第二次。2026-12-22 實測 630 次：
+# 首 chunk 95% 在 1.9 秒內，補送率 0.6%。只給 muse-*；日誌關鍵字 `first-chunk hedge`。
+MUSE_LLM_HEDGE_AFTER_SECS = 3.0
+
 # Gemini TTS（Gemini API 金鑰路徑）串流每個 chunk（含第一個）最多等多久
 # （la-only-go-live 5.1 審查 S1）。google-genai 本身不設逾時，上游或代理在連線後
 # 卡住時，回話中途的 TTS 會無限期等下去，來電者聽到的是沒有上限的靜音——閒置
@@ -971,6 +977,7 @@ def create_llm_service_from_provider(
                     extra={"reasoning_effort": "minimal"},
                 ),
                 first_chunk_timeout_secs=GEMINI_LLM_FIRST_CHUNK_TIMEOUT_SECS,
+                first_chunk_hedge_after_secs=MUSE_LLM_HEDGE_AFTER_SECS,
                 stream_idle_timeout_secs=GEMINI_STREAM_IDLE_TIMEOUT_SECS,
                 fallback_user_message=MUSE_FALLBACK_USER_MESSAGE,
                 **kwargs,

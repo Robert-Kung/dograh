@@ -35,12 +35,16 @@ through ``api/tests/support/livekit_failure_fakes.py`` and the fixtures in
 """
 
 import asyncio
+import json
 import time
 from unittest.mock import patch
 
+import httpx
 import pytest
 from google.genai.types import Candidate, Content, GenerateContentResponse, Part
+from openai import AsyncOpenAI
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
     ErrorFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
@@ -51,7 +55,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.tests.utils import run_test
 
 from api.services.configuration.registry import ServiceProviders
@@ -71,6 +75,7 @@ from api.tests.support.livekit_failure_fakes import (
     TRANSFERRED,
     make_call,
     ready_call,
+    settle,
     until,
 )
 from api.tests.support.silence_budget import (
@@ -325,3 +330,125 @@ async def test_stalled_gemini_stream_transfers_to_a_human(
     assert call.engine.log[2] == ("end", TRANSFERRED, False)
     assert call.state.llm_gate_closed
     await call.wd.stop()
+
+
+# --- Muse: the hedged first chunk (muse-llm-first-chunk-retry 3.2) ---
+
+
+class _SSE(httpx.AsyncByteStream):
+    """One spoken sentence, or a response that never produces a chunk."""
+
+    def __init__(self, text):
+        self._text = text
+
+    async def __aiter__(self):
+        if self._text is None:
+            await asyncio.Event().wait()
+        chunk = {
+            "id": "c",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "muse-ember-1.0",
+            "choices": [{"index": 0, "delta": {"content": self._text}}],
+        }
+        yield f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+
+
+class _LateSpeaker(FrameProcessor):
+    """Stands in for TTS and transport: speaks ``delay`` seconds after the text."""
+
+    def __init__(self, delay):
+        super().__init__()
+        self._delay = delay
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMTextFrame):
+            await asyncio.sleep(self._delay)
+            await self.push_frame(BotStartedSpeakingFrame(), FrameDirection.UPSTREAM)
+        await self.push_frame(frame, direction)
+
+
+async def _muse_turn(monkeypatch, services, refer, replies, *, speak_after=0.0):
+    """One owed reply on a LIVEKIT call; the n-th request gets the n-th reply."""
+    events, requests = [], []
+    monkeypatch.setattr(
+        sn, "log_event", lambda event, **fields: events.append((event, fields))
+    )
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_SSE(replies[len(requests) - 1]),
+        )
+
+    llm = create_llm_service_from_provider(
+        ServiceProviders.OPENAI.value,
+        "muse-ember-1.0",
+        FAKE_KEY,
+        base_url="https://api.meta.ai/v1",
+    )
+    llm._client = AsyncOpenAI(
+        api_key=FAKE_KEY,
+        base_url="https://api.meta.ai/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    # The first request in a process imports the SDK's chat resources, which on a
+    # slow machine outlasts the 0.4 s bound below; do it before the clock starts.
+    warm = httpx.MockTransport(lambda _: httpx.Response(200, json={}))
+    async with AsyncOpenAI(
+        api_key=FAKE_KEY, http_client=httpx.AsyncClient(transport=warm)
+    ) as client:
+        await client.chat.completions.create(model="m", messages=[])
+    # Same order as the factory's 3 s < 6 s < bot_silence 8 s, scaled down.
+    llm._first_chunk_hedge_after_secs = 0.1
+    llm._first_chunk_timeout_secs = 0.4
+    call = await ready_call(make_call(services, refer))
+    call.wd._clock = time.monotonic
+    call.wd._threshold = 0.6
+    prompt = LLMMessagesAppendFrame([{"role": "user", "content": "喂"}], run_llm=True)
+    await asyncio.wait_for(
+        run_test(
+            Pipeline([llm, EmptyLLMTurnFallbackProcessor(), _LateSpeaker(speak_after)]),
+            frames_to_send=[prompt, LLMContextFrame(LLMContext())],
+            observers=[call.wd],
+        ),
+        timeout=5,
+    )
+    await settle(0.8)  # past bot_silence: a second exit would have shown by now
+    await call.wd.stop()
+    reasons = [f["reason"] for e, f in events if e == "safetynet.triggered"]
+    return call, reasons, len(requests)
+
+
+async def test_muse_hedge_that_speaks_in_time_keeps_the_call(
+    monkeypatch, services, refer
+):
+    call, reasons, requests = await _muse_turn(
+        monkeypatch, services, refer, [None, "您好，請說。"]
+    )
+    assert requests == 2
+    assert reasons == [] and call.engine.log == []
+
+
+async def test_muse_hedge_that_speaks_too_late_leaves_by_bot_silence_once(
+    monkeypatch, services, refer
+):
+    call, reasons, requests = await _muse_turn(
+        monkeypatch, services, refer, [None, "您好，請說。"], speak_after=0.9
+    )
+    assert requests == 2
+    assert reasons == ["bot_silence"]
+    assert [e[0] for e in call.engine.log] == ["tts", "refer", "end"]
+
+
+async def test_muse_both_requests_stalled_transfers_once(monkeypatch, services, refer):
+    call, reasons, requests = await _muse_turn(
+        monkeypatch, services, refer, [None, None]
+    )
+    assert requests == 2
+    assert reasons == ["llm_error"]
+    assert [e[0] for e in call.engine.log] == ["tts", "refer", "end"]
+    assert call.engine.log[2] == ("end", TRANSFERRED, False)
