@@ -337,6 +337,7 @@ async def build_idle_call(
     press0_config: Optional[dict] = None,
     upstream: Optional[list[FrameProcessor]] = None,
     function_call_mute: bool = False,
+    transport=None,
 ) -> IdleCall:
     """Assemble the call the way ``_run_pipeline_impl`` does, around mocks.
 
@@ -349,6 +350,8 @@ async def build_idle_call(
     ``function_call_mute``: add ``FunctionCallUserMuteStrategy`` between the
     other two, so the user mute strategies are the production three
     (``run_pipeline.py``).
+    ``transport``: stands in for the ``MockTransport`` (its output must be a
+    ``BaseOutputTransport``), e.g. ``livekit_playout.PlayoutTransport``.
     """
     workflow_run = workflow_run if workflow_run is not None else livekit_run()
     livekit = workflow_run.mode == WorkflowRunMode.LIVEKIT.value
@@ -358,7 +361,7 @@ async def build_idle_call(
     call = IdleCall(output_blocks_after=None)
 
     tts = tts or MockTTSService(mock_audio_duration_ms=UTTERANCE_MS, frame_delay=0.001)
-    transport = MockTransport(
+    transport = transport or MockTransport(
         params=TransportParams(
             audio_in_enabled=True,
             audio_out_enabled=True,
@@ -413,6 +416,8 @@ async def build_idle_call(
     user_aggregator = aggregators.user()
 
     failure_exits = LiveKitFailureExits(workflow_run, None, is_realtime=is_realtime)
+    engine.set_failure_state(failure_exits.state)
+    engine.set_transport_output(output)
 
     idle_handler = engine.create_user_idle_handler(failure_exits)
 
@@ -528,6 +533,11 @@ async def run_idle_call(call: IdleCall, *, script=None, timeout: float = 20.0):
         await asyncio.wait_for(
             asyncio.gather(run_pipeline_worker(call.task), start()), timeout=timeout
         )
+    except Exception:
+        # gather leaves the worker running when the script raises; on the
+        # session-scoped test loop that hangs the whole run at its end.
+        await call.task.cancel(reason="test script failed")
+        raise
     finally:
         watchdog = call.failure_exits.watchdog
         if watchdog is not None:

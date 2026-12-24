@@ -23,7 +23,15 @@ from api.services.pipecat.livekit_failure_exits import (
     PLAYBACK_START_TIMEOUT_SECONDS,
 )
 from api.services.pipecat.livekit_idle_farewell import IDLE_END_DEADLINE_SECONDS
+from api.services.pipecat.livekit_recorded_prompts import (
+    INTERRUPTION_SETTLE_SECONDS,
+    RECORDED_START_TIMEOUT_SECONDS,
+)
 from api.services.pipecat.run_pipeline import LIVEKIT_MAX_USER_IDLE_TIMEOUT_SECS
+from api.services.pipecat.service_factory import (
+    GEMINI_LLM_FIRST_CHUNK_TIMEOUT_SECS,
+    GEMINI_TTS_STREAM_IDLE_TIMEOUT_SECS,
+)
 
 # design D9: TTS-unavailable continuous silence, provisional cap (1.4).
 SILENCE_BUDGET = 20.0
@@ -74,4 +82,31 @@ def idle_hangup_silence() -> dict[str, float]:
         "playback_stalled": PLAYBACK_GAP_TIMEOUT_SECONDS + IDLE_END_DEADLINE_SECONDS,
         # nothing queued, nothing waited for
         "tts_unavailable": idle_path_silence(IDLE_END_DEADLINE_SECONDS),
+    }
+
+
+def safetynet_prompt_silence() -> dict[str, float]:
+    """Worst continuous silence up to the transfer prompt, or to the REFER's
+    dial tone when it does not play, on the idle turn that bot_silence ends
+    (livekit-silent-gaps design D6).
+    """
+    bot_silence = (sn.max_silence_seconds(), watchdog_poll_seconds())
+    recording = (INTERRUPTION_SETTLE_SECONDS, RECORDED_START_TIMEOUT_SECONDS)
+    return {
+        # the spoken prompt never starts: straight to the REFER
+        "spoken_start_timeout": idle_path_silence(
+            *bot_silence, PLAYBACK_START_TIMEOUT_SECONDS
+        ),
+        # TTS already known to be down
+        "recorded": idle_path_silence(*bot_silence, *recording),
+        # TTS reports its error while the spoken prompt is awaited
+        "spoken_error_then_recorded": idle_path_silence(
+            *bot_silence, sn.LATE_TTS_ERROR_SECONDS, *recording
+        ),
+        # no bot_silence: the TTS stalls on the idle prompt's reply and says so
+        "tts_stalled_then_recorded": idle_path_silence(
+            GEMINI_LLM_FIRST_CHUNK_TIMEOUT_SECS,
+            GEMINI_TTS_STREAM_IDLE_TIMEOUT_SECS,
+            *recording,
+        ),
     }

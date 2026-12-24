@@ -49,8 +49,10 @@ from api.services.pipecat.livekit_dispatcher import DEFAULT_ROOM_PREFIX
 from api.services.pipecat.livekit_failure_exits import (
     CallFailureState,
     ErrorSource,
+    PlaybackOutcome,
     classify_error_source,
 )
+from api.services.pipecat.livekit_recorded_prompts import play_recorded_prompt
 from api.services.pipecat.livekit_transfer_flow import valid_destination
 from api.utils.background import (
     spawn,  # noqa: F401 — re-export; callers import from here
@@ -71,10 +73,15 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
 )
 from pipecat.observers.base_observer import BaseObserver
+from pipecat.transports.base_output import BaseOutputTransport
 
 _DEFAULT_MAX_SILENCE_SECONDS = 8.0
 _ANNOUNCE_MESSAGE = "為您轉接專員，請稍候。"
 _FAILURE_MESSAGE = "系統發生問題無法繼續服務，請稍後再撥，謝謝。"
+# A TTS error this soon after the transfer prompt was queued still leaves room
+# for the recorded one within the 20 s silence budget of the idle path; a later
+# one goes straight to the REFER (livekit-silent-gaps D6).
+LATE_TTS_ERROR_SECONDS = 1.5
 
 _MAX_FIRED = 1024
 _fired_runs: set[int] = set()
@@ -474,13 +481,15 @@ async def midcall_safetynet(
 
     - once the transfer flow owns the call (``before_refer``), the LLM is
       gated off and whatever holds the floor is interrupted;
-    - the transfer prompt plays only while TTS is usable, bounded by the
-      playback timeout (a timeout marks TTS unavailable and moves on);
+    - the transfer prompt is spoken while TTS is usable and played from the
+      recording once TTS has reported an error (:func:`_announce_transfer`);
+      either way the REFER waits until the caller has heard it, or its
+      playback timeout has passed;
     - STT stops as the REFER goes out, so a dead key stops costing a failed
       request per second;
-    - a failed REFER ends the call: after the bounded end prompt when the
-      transfer prompt got through, otherwise (TTS unavailable, or the
-      transfer prompt never played out) the room is deleted straight away.
+    - a failed REFER ends the call after an explicit end prompt, spoken or,
+      with TTS unavailable or the spoken one not played out, recorded — also
+      when the transfer prompt did not get through.
 
     On a call that is already ending, only makes sure the end happens within
     a bound. Returns ``"yielded"`` when a voice/press-0 transfer is in
@@ -519,8 +528,7 @@ async def midcall_safetynet(
     async def _before_refer() -> None:
         nonlocal announced
         state.llm_gate_closed = True
-        await _interrupt_stalled_turn(engine)
-        announced = await state.play_bounded(engine, _ANNOUNCE_MESSAGE)
+        announced = await _announce_transfer(engine, state, room_name)
         await state.stop_stt()
 
     try:
@@ -533,8 +541,11 @@ async def midcall_safetynet(
 
         from api.services.pipecat.livekit_transfer_flow import execute_cold_transfer
 
-        # A stalled LLM stream would hold the prompt and the REFER back.
-        await _interrupt_stalled_turn(engine)
+        # A stalled LLM stream would hold the prompt and the REFER back. Not
+        # ahead of a recorded prompt: that one interrupts for itself, and this
+        # interruption, arriving late, would cut its beginning.
+        if not state.tts_unavailable:
+            await _interrupt_stalled_turn(engine)
 
         destination = fallback_queue()
         if destination is None:
@@ -553,7 +564,7 @@ async def midcall_safetynet(
             # lookup, no hours.override_* event (livekit-safetynet ADDED req).
             consult_hours_override=False,
             before_refer=_before_refer,
-            before_refer_bounded=True,  # play_bounded carries its own bound
+            before_refer_bounded=True,  # the prompts carry their own bounds
             transfer_reason="safetynet",
             play_dialtone=True,  # LiveKit-made tone: no Google service needed
         )
@@ -590,13 +601,15 @@ async def midcall_safetynet(
         await state.stop_stt()
         from pipecat.utils.enums import EndTaskReason
 
-        # The end prompt only when there is reason to think it will be heard:
-        # if the transfer prompt did not get through, the EndFrame would only
-        # queue behind the same stuck or cut-off TTS (D9 SEC-35).
-        ended_with_prompt = announced is not False and await state.play_bounded(
-            engine, _FAILURE_MESSAGE
-        )
-        if not ended_with_prompt:
+        if state.realtime and announced is False:
+            spoken = False
+        else:
+            spoken = await state.play_bounded(engine, _FAILURE_MESSAGE)
+        if not spoken:
+            # Not a graceful end behind it: the EndFrame would only queue
+            # behind the same stuck or cut-off TTS (D9 SEC-35).
+            if not state.realtime:
+                await play_recorded_prompt(engine, state, "end", room_name=room_name)
             await engine.end_call_with_reason(
                 EndTaskReason.PIPELINE_ERROR.value, abort_immediately=True
             )
@@ -636,6 +649,30 @@ async def midcall_safetynet(
             room_name, "midcall_safetynet_error", workflow_run_id
         )
     return None
+
+
+async def _announce_transfer(engine, state: CallFailureState, room_name: str) -> bool:
+    """Tell the caller they are being transferred; whether they heard it out.
+
+    Spoken while TTS is usable. The recording takes over only once TTS has
+    *reported an error* (before this, or early in the spoken prompt): a spoken
+    prompt that merely never starts has already used up the silence budget, and
+    the REFER's dial tone follows at once (livekit-silent-gaps D6).
+    """
+    if not state.tts_unavailable:
+        await _interrupt_stalled_turn(engine)
+        prompt = await state.speak_prompt(engine, _ANNOUNCE_MESSAGE)
+        if prompt.outcome is PlaybackOutcome.PLAYED:
+            await state.playback.wait_drained(state.output_drain)
+            return True
+        errored_early = prompt.outcome is PlaybackOutcome.ABORTED and (
+            prompt.started or prompt.waited <= LATE_TTS_ERROR_SECONDS
+        )
+        if not errored_early:
+            return False
+    if state.realtime:
+        return False
+    return await play_recorded_prompt(engine, state, "transfer", room_name=room_name)
 
 
 async def _interrupt_stalled_turn(engine) -> None:
@@ -753,7 +790,8 @@ class SafetynetWatchdog(BaseObserver):
     ):
         super().__init__(**kwargs)
         self._on_fatal = on_fatal
-        self.state = state if state is not None else CallFailureState()
+        # LiveKitFailureExits hands over no state only for a realtime run.
+        self.state = state if state is not None else CallFailureState(realtime=True)
         self._room_name = room_name
         self._workflow_run_id = workflow_run_id
         # An ErrorFrame is observed once per processor hop; dedup by frame id
@@ -803,6 +841,8 @@ class SafetynetWatchdog(BaseObserver):
             return
 
         playback = self.state.playback
+        if isinstance(getattr(data, "source", None), BaseOutputTransport):
+            playback.note_output(frame)
         if isinstance(frame, BotStartedSpeakingFrame):
             playback.note_started(frame)
         elif isinstance(frame, BotSpeakingFrame):
@@ -932,7 +972,7 @@ class SafetynetWatchdog(BaseObserver):
     def report_tts_unavailable(self, why: str) -> None:
         """A fixed text never played: TTS counts as down and the safetynet
         takes the call (r3b-closed-greeting review IR1). Same reason as a TTS
-        ErrorFrame, so the exit skips its own prompt and goes to the fallback.
+        ErrorFrame, so the exit does not try to speak its own prompt either.
         """
         self.state.mark_tts_unavailable(why)
         self._fire("tts_error")

@@ -991,6 +991,7 @@ async def _run_pipeline_impl(
     from api.services.pipecat.livekit_safetynet import LiveKitFailureExits
 
     failure_exits = LiveKitFailureExits(workflow_run, stt, is_realtime=is_realtime)
+    engine.set_failure_state(failure_exits.state)
 
     # Register user idle event handlers. On a LIVEKIT call the second idle
     # says a fixed goodbye before it ends the call (idle-hangup-farewell).

@@ -95,7 +95,9 @@ class AnswerFailed(Exception):
         self.stage = stage
 
 
-_prompts: dict[str, bytes] = {}
+_prompts: dict[str, bytes] = {}  # as the answering participant plays them
+_recordings: dict[str, bytes] = {}  # the same two as recorded: no lead, no padding
+_resampled: dict[tuple[str, int], bytes] = {}
 _disabled_reason: Optional[str] = "not_validated"
 _active = 0
 
@@ -108,7 +110,7 @@ def _prompt_seconds(pcm: bytes) -> float:
     return len(pcm) / (SAMPLE_RATE * NUM_CHANNELS * SAMPLE_WIDTH)
 
 
-def _load_prompt(path: Path) -> bytes:
+def _read_recording(path: Path) -> bytes:
     with wave.open(str(path)) as w:
         shape = (w.getframerate(), w.getnchannels(), w.getsampwidth())
         if shape != (SAMPLE_RATE, NUM_CHANNELS, SAMPLE_WIDTH):
@@ -120,6 +122,10 @@ def _load_prompt(path: Path) -> bytes:
         raise ValueError("empty")
     if _prompt_seconds(pcm) > MAX_PROMPT_SECONDS:
         raise ValueError(f"longer than {MAX_PROMPT_SECONDS:.0f} s")
+    return pcm
+
+
+def _answer_prompt(pcm: bytes) -> bytes:
     lead = b"\x00" * (
         int(LEAD_SILENCE_SECONDS * SAMPLE_RATE) * NUM_CHANNELS * SAMPLE_WIDTH
     )
@@ -137,17 +143,19 @@ def validate_answer_assets() -> None:
     this catches mount drift after it. The event carries the file name and
     the failure's type only — no paths, no exception text.
     """
-    global _prompts, _disabled_reason
+    global _prompts, _recordings, _disabled_reason
     if not os.environ.get("LIVEKIT_URL"):
         return
     directory = answer_audio_dir()
+    _resampled.clear()
     loaded: dict[str, bytes] = {}
     for name, filename in PROMPT_FILES.items():
         try:
-            loaded[name] = _load_prompt(directory / filename)
+            loaded[name] = _read_recording(directory / filename)
         except Exception as e:
             kind = "invalid" if isinstance(e, ValueError) else type(e).__name__
-            _prompts, _disabled_reason = {}, f"{filename}: {kind}"
+            _prompts, _recordings = {}, {}
+            _disabled_reason = f"{filename}: {kind}"
             logger.error(
                 f"answering participant disabled: {filename}: {e} (dir {directory})"
             )
@@ -155,12 +163,35 @@ def validate_answer_assets() -> None:
                 ANSWER_DISABLED_EVENT, room_name="", reason=_disabled_reason
             )
             return
-    _prompts, _disabled_reason = loaded, None
+    _recordings, _disabled_reason = loaded, None
+    _prompts = {name: _answer_prompt(pcm) for name, pcm in loaded.items()}
     logger.info(
         f"answering participant ready: prompts "
-        f"{ {k: round(_prompt_seconds(v), 2) for k, v in loaded.items()} } s, "
+        f"{ {k: round(_prompt_seconds(v), 2) for k, v in _prompts.items()} } s, "
         f"hard cap {hard_cap_seconds():.1f} s"
     )
+
+
+def recorded_prompt(name: str, sample_rate: int) -> Optional[bytes]:
+    """One prompt as recorded, at ``sample_rate``, for a live pipeline
+    (livekit-silent-gaps D6). None when the assets are unavailable — both of
+    them, even if only one file is missing; :func:`disabled_reason` says why.
+    """
+    if name not in _recordings:
+        return None
+    key = (name, sample_rate)
+    if key not in _resampled:
+        import numpy as np
+        import soxr
+
+        samples = np.frombuffer(_recordings[name], dtype=np.int16)
+        _resampled[key] = soxr.resample(samples, SAMPLE_RATE, sample_rate).tobytes()
+    return _resampled[key]
+
+
+def disabled_reason() -> Optional[str]:
+    """Why the prompts did not load; None once they have."""
+    return _disabled_reason
 
 
 def _play_limit(pcm: bytes) -> float:

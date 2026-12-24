@@ -11,7 +11,8 @@ takes longer than ``stream_idle_timeout_secs`` and pushes a non-fatal
 ``ErrorFrame``. This file wires that to the call's exit with the real TTS
 service built by ``service_factory`` and the real safetynet watchdog: the
 error is a TTS error, TTS is marked unavailable, and the call is transferred
-without a prompt (design D9, TTS row).
+without a spoken prompt (design D9, TTS row; the recording that takes its
+place is not loaded here).
 
 The factory sets the timeout to 3 s (``GEMINI_TTS_STREAM_IDLE_TIMEOUT_SECS``),
 the same as the playback start timeout;

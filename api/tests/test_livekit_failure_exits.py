@@ -3,7 +3,9 @@
 Every non-fatal ErrorFrame on a LIVEKIT call has a defined exit, the transfer
 prompt and the end prompt are bounded by the playback timeout measured at the
 output transport, STT and the LLM stop as the REFER goes out, and a failed
-REFER ends the call — without the end prompt when TTS is unavailable.
+REFER ends the call. With TTS unavailable the prompts are recordings; none are
+loaded here, so these cases show the exit without them — the recordings are
+covered by ``test_livekit_recorded_prompts``.
 
 Errors are injected with fakes that live only in the tests (D9: no runtime
 fault injection): ``api/tests/support/livekit_failure_fakes.py`` and the
@@ -466,7 +468,7 @@ async def test_end_prompt_after_failed_refer_does_not_reach_the_llm(services, re
 @pytest.mark.asyncio
 async def test_key_failure_combination(services, refer):
     """Shared key dead: STT keeps failing, TTS fails, the REFER is rejected →
-    one REFER without prompt, then BYE without the end prompt."""
+    one REFER without a spoken prompt, then BYE without a spoken end prompt."""
     refer.result = {"status": "failed", "reason": "sip_refer_rejected"}
     call = await ready_call(make_call(services, refer, tts="error"))
     await call.wd.on_push_frame(push_data(tts_error(services)))
@@ -871,7 +873,7 @@ async def test_settle_bound_starts_after_the_transfer_prompt(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stt_threshold_with_tts_down_and_refer_rejected(services, refer):
-    """SEC-43: the STT path, too, ends without the end prompt when TTS is down."""
+    """SEC-43: the STT path, too, tries no spoken end prompt when TTS is down."""
     refer.result = {"status": "failed", "reason": "sip_refer_rejected"}
     call = await ready_call(make_call(services, refer))
     call.state.mark_tts_unavailable("earlier TTS error")
@@ -1019,11 +1021,12 @@ async def test_voice_transfer_prompt_stays_inside_the_settle_bound(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_transfer_prompt_talked_over_then_refer_rejected_byes_at_once(
+async def test_transfer_prompt_talked_over_then_refer_rejected_tries_the_end_prompt(
     services, refer
 ):
     """R17: the transfer prompt never played out (the caller spoke into a
-    stuck TTS) → after a rejected REFER, BYE without the end prompt."""
+    stuck TTS) → after a rejected REFER the end prompt is tried all the same
+    (livekit-silent-gaps D6), bounded, and the BYE follows."""
     from pipecat.frames.frames import VADUserStartedSpeakingFrame
 
     refer.result = {"status": "failed", "reason": "sip_refer_rejected"}
@@ -1042,6 +1045,7 @@ async def test_transfer_prompt_talked_over_then_refer_rejected_byes_at_once(
     )
     await call.wd.on_push_frame(push_data(_llm_429(services)))
     await until(lambda: call.engine.entries("bye"))
-    assert [e[0] for e in call.engine.log] == ["tts", "refer", "end", "bye"]
-    assert not call.state.tts_unavailable  # not blamed, but not retried either
+    assert [e[0] for e in call.engine.log] == ["tts", "refer", "tts", "end", "bye"]
+    assert "請稍後再撥" in call.engine.log[2][1]
+    assert not call.state.tts_unavailable  # not blamed
     await call.wd.stop()

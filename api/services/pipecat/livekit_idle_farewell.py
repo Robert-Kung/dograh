@@ -38,8 +38,11 @@ from api.services.pipecat.livekit_failure_exits import (
     CallFailureState,
     PlaybackOutcome,
 )
+from api.services.pipecat.livekit_failure_exits import (
+    cut_current_turn as _cut_current_turn,
+)
 from api.utils.background import spawn
-from pipecat.frames.frames import CancelFrame, InterruptionFrame, TTSSpeakFrame
+from pipecat.frames.frames import CancelFrame, TTSSpeakFrame
 from pipecat.utils.enums import EndTaskReason
 
 # From the decision to end until the call must be over. Not from the idle
@@ -68,22 +71,6 @@ def idle_farewell_in_progress(exits) -> bool:
 
 def _transfer_in_progress(engine) -> bool:
     return getattr(engine, "_livekit_transfer_in_progress", False) is True
-
-
-async def _cut_current_turn(engine) -> None:
-    """Interrupt whatever holds the floor, ahead of the next frame queued.
-
-    Straight into the pipeline, so that a frame queued after this call enters
-    behind the interruption. ``livekit_safetynet._interrupt_stalled_turn``
-    sends it by way of the worker's upstream queue instead, and it then lands
-    after a ``TTSSpeakFrame`` queued right behind it — cutting the goodbye
-    itself (measured in test_idle_hangup_farewell's harness). Best effort:
-    never raises.
-    """
-    try:
-        await engine.task._pipeline.queue_frame(InterruptionFrame())
-    except Exception as e:
-        logger.warning(f"idle farewell interruption skipped: {e}")
 
 
 async def _play_farewell(

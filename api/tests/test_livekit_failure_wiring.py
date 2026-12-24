@@ -310,3 +310,14 @@ def test_the_idle_handler_gets_the_failure_exits():
 
     assert [ast.unparse(arg) for arg in create.args] == ["failure_exits"]
     assert build.lineno < create.lineno
+
+
+def test_the_engine_gets_the_failure_exits_state():
+    """livekit-silent-gaps D5: the transfer tool plays its announcement out
+    against the state the watchdog feeds."""
+    calls = _impl_calls()
+    [build] = calls["LiveKitFailureExits"]
+    [share] = calls["set_failure_state"]
+
+    assert [ast.unparse(arg) for arg in share.args] == ["failure_exits.state"]
+    assert build.lineno < share.lineno
