@@ -205,17 +205,19 @@ async def test_refer_failure_announces_fallback(monkeypatch):
 
 
 @pytest.mark.skipif(not PIPECAT, reason="pipecat runtime not installed")
-async def test_already_transferring_is_silent(monkeypatch):
+@pytest.mark.parametrize("reason", ["already_transferring", "call_over"])
+async def test_already_transferring_is_silent(monkeypatch, reason):
     from pipecat.processors.frame_processor import FrameDirection
 
     # The concurrent trigger owns the transfer; the loser must not double-announce.
+    # A call that ended before the REFER has nobody left to tell.
     gate, calls = _make_gate(
         monkeypatch,
         now_values=[1000.0],
         execute_result={
             "status": "failed",
             "action": "transfer_failed",
-            "reason": "already_transferring",
+            "reason": reason,
         },
     )
     await gate.process_frame(_dtmf("0"), FrameDirection.DOWNSTREAM)

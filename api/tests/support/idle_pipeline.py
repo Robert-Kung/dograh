@@ -562,6 +562,7 @@ async def build_idle_call(
             FrameProcessorPassthrough(),
             failure_state=failure_exits.state,
             empty_turn_phase=engine.empty_turn_phase,
+            press0_gate=gate[0] if gate else None,
         )
     task = PipelineWorker(pipeline, params=PipelineParams(), enable_rtvi=False)
     engine.set_task(task)

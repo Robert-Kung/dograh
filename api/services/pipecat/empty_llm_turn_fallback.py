@@ -27,7 +27,7 @@ LLM 的 input task 依序轉送，早於被取消那輪的 End 抵達。標記�
 其他直接 broadcast_interruption、沒有先送標記的來源不在此保證內。LLM 自然結束後
 對方才開口的空輪仍會補話（固有的競態窗口）。被插話的輪不改變連續空輪的計數。
 
-**來電者發言中不請對方再說（LIVEKIT 級聯通話，``quiet_in_user_turn``）。** 上面的標記是
+**來電者發言中不請對方再說（會補答的 LIVEKIT 通話，``quiet_in_user_turn``）。** 上面的標記是
 SystemFrame，會越過同一瞬間才送出的 LLMFullResponseStartFrame：標記先到、Start 後到，
 被取消的那輪就又像空輪。因此另記來電者的發言是否進行中，進行中不補再提示、也不改變
 計數；沒播出的回覆由 livekit_owed_reply 在發言結束後處理。結束節點的道別照補。其他

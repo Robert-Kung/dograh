@@ -12,9 +12,18 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from loguru import logger
+from pipecat.audio.dtmf.types import KeypadEntry
+from pipecat.frames.frames import InputDTMFFrame
 
-from api.services.pipecat.empty_llm_turn_fallback import EMPTY_LLM_TURN_FALLBACK_TEXT
+from api.services.pipecat.empty_llm_turn_fallback import (
+    EMPTY_LLM_TURN_FALLBACK_TEXT,
+    EmptyLLMTurnFallbackProcessor,
+)
 from api.services.pipecat.livekit_owed_reply import ANSWER_AGAIN_PROMPT
+from api.services.pipecat.transfer_context_handoff import snapshot_messages
+from api.services.workflow.pipecat_engine_variable_extractor import (
+    VariableExtractionManager,
+)
 from api.tests.support.heard_caller import HeardCaller
 from api.tests.support.idle_pipeline import (
     GREETING,
@@ -93,16 +102,18 @@ class Call(types.SimpleNamespace):
         ]
 
     def asked_again(self):
-        return sum(
-            m.get("content") == ANSWER_AGAIN_PROMPT
-            for m in self.engine.context.messages
-        )
+        """Requests to the LLM that carried the prompt."""
+        return sum(_prompted(messages) for messages in self.requests)
 
     def said(self, text):
         return sum(
             m["role"] == "user" and m.get("content") == text
             for m in self.engine.context.messages
         )
+
+
+def _prompted(messages):
+    return any(m.get("content") == ANSWER_AGAIN_PROMPT for m in messages)
 
 
 async def _run(workflow, steps, script, *, delay=0.0, **kwargs):
@@ -119,7 +130,14 @@ async def _run(workflow, steps, script, *, delay=0.0, **kwargs):
     idle = await build_idle_call(
         workflow, llm, stt=caller, transport=PlayoutTransport(), **kwargs
     )
-    call = Call(**idle.__dict__, stt=caller, turns=[], fatal=[])
+    call = Call(**idle.__dict__, stt=caller, turns=[], fatal=[], requests=[])
+    get_chat_completions = llm.get_chat_completions
+
+    async def recording_request(context):
+        call.requests.append(list(context.messages))
+        return await get_chat_completions(context)
+
+    llm.get_chat_completions = recording_request
 
     @call.user_aggregator.event_handler("on_user_turn_stopped")
     async def stopped(_aggregator, _strategy, message):
@@ -138,6 +156,8 @@ async def _run(workflow, steps, script, *, delay=0.0, **kwargs):
         await call.engine.end_call_with_reason("test", abort_immediately=True)
 
     await run_idle_call(idle, script=run, timeout=30)
+    # Whatever happened, the prompt is not part of the conversation.
+    assert not _prompted(call.engine.context.messages)
     return call
 
 
@@ -492,6 +512,225 @@ async def test_three_noises_in_a_row_bring_in_a_human_once(
     assert call.asked_again() == 2
     assert call.fatal == ["bot_silence"]
     assert len(_reply_logs(logs)) == 3
+
+
+# --- Text ahead of a tool call: the LLM holds the call back until the bot has
+# stopped, and a noise stops it ------------------------------------------------
+
+FILLER = "請稍候我查一下。"
+
+
+def _filler_and(name):
+    return MockLLMService.create_mixed_chunks(FILLER * 12, name, {})
+
+
+async def _noise_over_the_filler(call):
+    await call.stt.final(QUESTION)
+    await seen(call, "bot_started", 2)
+    await asyncio.sleep(0.2)
+    await call.noise()
+
+
+@pytest.mark.parametrize(
+    "seconds",
+    [None, 0, 0.001, 0.02, 1.5],
+    ids=["at-once", "tick", "1ms", "20ms", "slow"],
+)
+async def test_noise_over_the_filler_gets_the_tool_answer_only(
+    three_node_workflow_no_variable_extraction, seconds
+):
+    """The noise releases the tool call and ends its own turn; however soon the
+    result is there, it brings the one reply."""
+
+    async def lookup(params):
+        if seconds is not None:
+            await asyncio.sleep(seconds)
+        await params.result_callback({"hours": "09:00-18:00"})
+
+    async def script(call):
+        call.llm.register_function("lookup", lookup)
+        await _noise_over_the_filler(call)
+        await call.heard_out(AGAIN)
+        await asyncio.sleep(1.0)
+
+    call = await _run(
+        three_node_workflow_no_variable_extraction,
+        [_filler_and("lookup"), _text(AGAIN), _text(LATER)],
+        script,
+        delay=0.3,
+    )
+
+    assert call.turns == [QUESTION, ""]
+    assert call.asked_again() == 0
+    assert call.llm.get_current_step() == 3
+    assert call.replies()[-1] == AGAIN
+
+
+async def test_noise_over_the_filler_of_a_node_change_gets_one_answer(
+    three_node_workflow_no_variable_extraction,
+):
+    """The real transition function: done in next to no time."""
+    workflow = three_node_workflow_no_variable_extraction
+    start = workflow.nodes[workflow.start_node_id]
+    [edge] = start.out_edges
+
+    async def script(call):
+        await _noise_over_the_filler(call)
+        await call.heard_out(AGAIN)
+        await asyncio.sleep(1.0)
+        call.node = call.engine._current_node.id
+
+    call = await _run(
+        workflow,
+        [_filler_and(edge.get_function_name()), _text(AGAIN), _text(LATER)],
+        script,
+        delay=0.3,
+    )
+
+    assert call.node == edge.target
+    assert call.turns == [QUESTION, ""]
+    assert call.asked_again() == 0
+    assert call.llm.get_current_step() == 3
+
+
+async def test_tool_answer_cut_off_after_a_cut_off_filler_is_given_again(
+    three_node_workflow_no_variable_extraction,
+):
+    async def script(call):
+        call.llm.register_function("lookup", lookup)
+        await _noise_over_the_filler(call)
+        await seen(call, "bot_started", 3)
+        await asyncio.sleep(0.2)
+        await call.noise()
+        await call.heard_out(AGAIN)
+
+    async def lookup(params):
+        await params.result_callback({"hours": "09:00-18:00"})
+
+    call = await _run(
+        three_node_workflow_no_variable_extraction,
+        [_filler_and("lookup"), _text(FIRST * 12), _text(AGAIN), _text(LATER)],
+        script,
+        delay=0.3,
+    )
+
+    assert call.turns == [QUESTION, "", ""]
+    assert call.asked_again() == 1
+    assert call.replies()[-1] == AGAIN
+
+
+# --- The prompt is for one request --------------------------------------------
+
+
+async def test_the_prompt_is_not_part_of_the_conversation(
+    three_node_workflow_no_variable_extraction,
+):
+    """Neither the hand-off snapshot nor the variable extraction nor any later
+    request sees it; the reply it brought does stay."""
+
+    async def script(call):
+        await call.stt.final(QUESTION)
+        await until(lambda: call.failure_exits.state.reply.owed)
+        await call.noise()
+        await call.heard_out(AGAIN)
+        await call.stt.final(WORDS)
+        await call.heard_out(LATER)
+        context = call.engine.context
+        call.snapshot = snapshot_messages(context)
+        call.history = VariableExtractionManager(
+            call.engine
+        )._build_conversation_history()
+
+    call = await _run(
+        three_node_workflow_no_variable_extraction,
+        [_text(AGAIN), _text(LATER)],
+        script,
+        delay=0.7,
+    )
+
+    assert [_prompted(messages) for messages in call.requests][-2:] == [True, False]
+    assert call.asked_again() == 1
+    contents = [m["content"] for m in call.snapshot]
+    assert contents[-4:] == [QUESTION, AGAIN, WORDS, LATER]
+    assert ANSWER_AGAIN_PROMPT not in contents
+    assert ANSWER_AGAIN_PROMPT not in call.history
+    assert AGAIN in call.history
+
+
+async def test_words_after_a_superseded_request_do_not_see_its_prompt(
+    three_node_workflow_no_variable_extraction,
+):
+    async def script(call):
+        await call.stt.final(QUESTION)
+        await until(lambda: call.failure_exits.state.reply.owed)
+        await call.noise()
+        await until(call.asked_again, timeout=5)
+        await call.stt.final(WORDS)
+        await call.heard_out(LATER)
+
+    call = await _run(
+        three_node_workflow_no_variable_extraction, [_text(LATER)], script, delay=0.7
+    )
+
+    assert call.requests[-1][-1]["content"] == WORDS
+    assert not _prompted(call.requests[-1])
+
+
+# --- Pressing 0, and calls without this ---------------------------------------
+
+
+async def test_pressing_0_in_an_open_turn_drops_the_reply(
+    three_node_workflow_no_variable_extraction,
+):
+    """The after-hours notice is what the caller hears; the turn then ends
+    without words, and the old question is not answered on top of it."""
+    notice = "目前為非營運時間。"
+
+    async def script(call):
+        await call.stt.final(QUESTION)
+        await seen(call, "bot_started", 2)
+        noise = asyncio.create_task(call.noise(1.0))
+        await until(lambda: call.failure_exits.state.reply.cut)
+        await call.transport.input().push_frame(InputDTMFFrame(button=KeypadEntry.ZERO))
+        await noise
+        await until(lambda: len(call.turns) == 2, timeout=5)
+        await asyncio.sleep(1.0)
+
+    call = await _run(
+        three_node_workflow_no_variable_extraction,
+        [_text(FIRST * 12), _text(AGAIN)],
+        script,
+        press0_config={
+            "destination": "tel:+886900000000",
+            "schedule": {"tz": "Asia/Taipei"},
+            "afterHoursMessage": notice,
+        },
+    )
+
+    assert call.turns == [QUESTION, ""]
+    assert notice in call.tts.received_texts
+    assert call.asked_again() == 0
+    assert AGAIN not in call.tts.received_texts
+
+
+@pytest.mark.parametrize("external_turns", [False, True])
+async def test_please_repeat_is_withheld_only_where_replies_are_made_up_for(
+    three_node_workflow_no_variable_extraction, external_turns
+):
+    call = await build_idle_call(
+        three_node_workflow_no_variable_extraction,
+        DelayedMockLLM(mock_steps=[]),
+        stt=HeardCaller(),
+        external_turns=external_turns,
+    )
+    [fallback] = [
+        p
+        for pipeline in call.task._pipeline.processors
+        for p in getattr(pipeline, "processors", [])
+        if isinstance(p, EmptyLLMTurnFallbackProcessor)
+    ]
+
+    assert fallback._quiet_in_user_turn is not external_turns
 
 
 # --- 2.5: the two ways a turn could end empty ---------------------------------

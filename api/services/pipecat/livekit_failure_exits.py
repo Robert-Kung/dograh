@@ -199,6 +199,8 @@ class PlaybackTracker:
         self.user_spoke = 0
         # interruptions the output transport has handled or is handling
         self.interrupted = 0
+        # an interruption took back what the caller had not heard yet
+        self._cleared = False
         self._last_audio = clock()
         self._last_stopped: Optional[float] = None
         # frames someone waits to see leave the output transport: id -> seen
@@ -220,6 +222,7 @@ class PlaybackTracker:
         if self._first_sight(frame):
             self._stopped_at_start.append(self.stopped)
             self.started += 1
+            self._cleared = False
             self._audio()
 
     def note_audio(self, frame: Frame) -> None:
@@ -246,6 +249,7 @@ class PlaybackTracker:
         """
         if isinstance(frame, InterruptionFrame) and self._first_sight(frame):
             self.interrupted += 1
+            self._cleared = True
             self._changed.set()
         if frame.id in self._expected:
             self._expected[frame.id] = True
@@ -289,12 +293,13 @@ class PlaybackTracker:
         self, seconds: float, *, interrupt_mark: Optional[int] = None
     ) -> bool:
         """Until the caller has heard the last speech out: ``seconds`` after
-        the bot stopped (at once if that is long ago). False when an
-        interruption past ``interrupt_mark`` cleared the tail meanwhile."""
+        the bot stopped (at once if that is long ago, or an interruption left
+        nothing to hear). False when that interruption is one past
+        ``interrupt_mark``."""
         while True:
             if interrupt_mark is not None and self.interrupted > interrupt_mark:
                 return False
-            if self._last_stopped is None:
+            if self._last_stopped is None or self._cleared:
                 return True
             remaining = self._last_stopped + seconds - self._clock()
             if remaining <= 0:
@@ -381,6 +386,9 @@ class CallFailureState:
         self.playback = PlaybackTracker(clock)
         # The reply the caller is waiting for (livekit-silent-gaps D2).
         self.reply = OwedReply()
+        # Set where a wordless turn's lost reply is made up for: not when the
+        # STT decides on turns itself (livekit_owed_reply).
+        self.answers_again = False
         self.playback_start_timeout = playback_start_timeout
         self.playback_gap_timeout = playback_gap_timeout
         self.output_drain = output_drain
@@ -454,8 +462,33 @@ class CallFailureState:
             waited=time.monotonic() - queued_at,
         )
 
+    async def _spoken_out(self, engine) -> bool:
+        """Whatever the bot is still saying (or about to) has gone out; False
+        when it is stuck, i.e. no audio for the playback start timeout."""
+        mark = SpeechMarkFrame()
+        self.playback.expect(mark)
+        await engine.task.queue_frame(mark)
+        return await self.playback.wait_output(
+            mark, self.playback_start_timeout, while_speaking=True
+        )
+
+    async def finish_speaking(self, engine) -> None:
+        """Wait until the caller has heard out what the bot is saying: a REFER
+        without an announcement of its own (the after-hours alternate queue)
+        would cover it with the dial tone. Never raises."""
+        try:
+            if not await self._spoken_out(engine):
+                logger.warning("speech ahead of the REFER is stuck; REFER now")
+        except Exception as e:
+            logger.warning(f"wait before REFER skipped: {type(e).__name__}: {e}")
+        await self.playback.wait_drained(self.output_drain)
+
     async def announce_before_refer(
-        self, engine, queue_prompt: Callable[[], Awaitable[bool]]
+        self,
+        engine,
+        queue_prompt: Callable[[], Awaitable[bool]],
+        *,
+        synthesized: bool,
     ) -> None:
         """The voice tool's transfer announcement, played out before the REFER
         (livekit-silent-gaps D5).
@@ -463,7 +496,9 @@ class CallFailureState:
         ``queue_prompt`` queues the configured text or recording and returns
         whether there was one. Whatever the bot is still saying is waited out
         first, so it is not taken for the announcement (nor covered by the
-        REFER's dial tone when there is no announcement). Bounded by the
+        REFER's dial tone when there is no announcement); if that is stuck, the
+        announcement behind it is given up too. ``synthesized``: it needs the
+        TTS, so a TTS error before it starts gives it up at once. Bounded by the
         playback timeouts only: the caller speaking does not call it off —
         the tool call mutes them, but their VAD frames still reach the
         tracker. Unlike :meth:`speak_prompt` a timeout does not condemn TTS:
@@ -471,21 +506,27 @@ class CallFailureState:
         """
         tracker = self.playback
         try:
-            mark = SpeechMarkFrame()
-            tracker.expect(mark)
-            await engine.task.queue_frame(mark)
-            await tracker.wait_output(
-                mark, self.playback_start_timeout, while_speaking=True
-            )
+            spoken_out = await self._spoken_out(engine)
             started_mark = tracker.started
+
+            def tts_failed() -> bool:
+                return (
+                    synthesized
+                    and self.tts_unavailable
+                    and tracker.started == started_mark
+                )
+
+            if not spoken_out or tts_failed():
+                why = "TTS error" if spoken_out else "speech ahead of it is stuck"
+                logger.warning(f"transfer announcement given up ({why}); REFER now")
             # A recording is fetched first; that must not hold the REFER.
-            if await asyncio.wait_for(queue_prompt(), self.playback_start_timeout):
+            elif await asyncio.wait_for(queue_prompt(), self.playback_start_timeout):
                 outcome = await tracker.wait_played(
                     started_mark=started_mark,
                     user_mark=None,
                     start_timeout=self.playback_start_timeout,
                     gap_timeout=self.playback_gap_timeout,
-                    abort=lambda: False,
+                    abort=tts_failed,
                 )
                 if outcome is not PlaybackOutcome.PLAYED:
                     logger.warning(f"transfer announcement {outcome.value}; REFER now")

@@ -29,7 +29,10 @@ from typing import Optional
 
 from loguru import logger
 
-from api.services.pipecat.empty_llm_turn_fallback import is_function_call
+from api.services.pipecat.empty_llm_turn_fallback import (
+    CallerBargeInFrame,
+    is_function_call,
+)
 from pipecat.frames.frames import (
     Frame,
     FunctionCallCancelFrame,
@@ -43,6 +46,7 @@ from pipecat.frames.frames import (
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.utils.text.alnum_utils import has_alnum
 
 MAX_ANSWERS_AGAIN = 2
@@ -61,6 +65,23 @@ ANSWER_AGAIN_PROMPT = (
 @dataclass
 class AnswerAgainFrame(LLMContextFrame):
     """Our own request to the LLM, told apart from everybody else's."""
+
+
+def _with_prompt(context: LLMContext) -> LLMContext:
+    """``context`` as it stands, plus the prompt: for one request only.
+
+    The conversation itself never holds the prompt, so it reaches neither the
+    hand-off snapshot nor the variable extraction, nor any later reply. What
+    comes of the request is written to the conversation as usual: the
+    aggregators keep their own context.
+    """
+    once = LLMContext(
+        [*context.messages, {"role": "user", "content": ANSWER_AGAIN_PROMPT}],
+        tools=context.tools,
+        tool_choice=context.tool_choice,
+    )
+    once.set_otel_span_name(context.get_otel_span_name())
+    return once
 
 
 class OwedReply:
@@ -116,12 +137,15 @@ class OwedReply:
             self._user_turn = True
         elif isinstance(frame, UserStoppedSpeakingFrame):
             self._user_turn = False
+        elif isinstance(frame, CallerBargeInFrame):
+            # Pressed 0, just ahead of its interruption: the transfer speaks
+            # next, even when the caller's turn is still open.
+            self.settle()
         elif isinstance(frame, InterruptionFrame) and self.owed:
             if self._user_turn:
                 self.cut = True
             else:
-                # Pressed 0, the safetynet, a goodbye: whoever cut it off
-                # speaks next.
+                # The safetynet, a goodbye: whoever cut it off speaks next.
                 self.settle()
         return False
 
@@ -149,6 +173,10 @@ class OwedReply:
             self._called_tool = True
             if isinstance(frame, FunctionCallsStartedFrame):
                 self.tools.update(f.tool_call_id for f in frame.function_calls)
+                # What the user turn cut off was the text ahead of this call
+                # (the LLM holds the call back until the bot has stopped).
+                # The reply comes with the result, however soon that is.
+                self.cut = False
 
     def note_output(self, frame: Frame) -> None:
         """``frame`` left the output transport, behind all audio ahead of it."""
@@ -179,6 +207,7 @@ def answer_again_after_empty_turns(
     if exits.state is None or external_turns:
         return
     state = exits.state
+    state.answers_again = True
     reply: OwedReply = state.reply
 
     @user_aggregator.event_handler("on_user_turn_stopped")
@@ -219,5 +248,4 @@ def answer_again_after_empty_turns(
             f"reply lost to a wordless turn: answering again "
             f"({reply.lost}/{MAX_ANSWERS_AGAIN}), room={watchdog.room_name}"
         )
-        aggregator.add_messages([{"role": "user", "content": ANSWER_AGAIN_PROMPT}])
-        await aggregator.push_frame(AnswerAgainFrame(aggregator.context))
+        await aggregator.push_frame(AnswerAgainFrame(_with_prompt(aggregator.context)))

@@ -14,7 +14,9 @@ from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
+from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
+    InputDTMFFrame,
     TTSSpeakFrame,
     VADUserStartedSpeakingFrame,
 )
@@ -70,7 +72,7 @@ def refer(monkeypatch):
     from api.services.observability import call_outcome
     from api.services.pipecat import livekit_cold_transfer
 
-    out = types.SimpleNamespace(calls=[], call=None)
+    out = types.SimpleNamespace(calls=[], call=None, outcomes=[])
 
     async def cold_transfer(room_name, destination, **kwargs):
         out.calls.append(
@@ -87,11 +89,11 @@ def refer(monkeypatch):
             "reason": "sip_refer_error",
         }
 
-    async def nothing(*args, **kwargs):
-        pass
+    async def record(*args, outcome, **kwargs):
+        out.outcomes.append(outcome)
 
     monkeypatch.setattr(livekit_cold_transfer, "cold_transfer_to_human", cold_transfer)
-    monkeypatch.setattr(call_outcome, "record_call_outcome", nothing)
+    monkeypatch.setattr(call_outcome, "record_call_outcome", record)
     return out
 
 
@@ -104,7 +106,16 @@ def _config(**kwargs):
     }
 
 
-async def _build(refer, workflow, *, text="", tts=None):
+def _after_hours(**kwargs):
+    return _config(
+        schedule=CLOSED,
+        afterHoursAction="alternate_queue",
+        alternateDestination=NIGHT,
+        **kwargs,
+    )
+
+
+async def _build(refer, workflow, *, text="", tts=None, **kwargs):
     """A call whose LLM greets, then calls the transfer tool, then replies."""
     tool = MockLLMService.create_mixed_chunks(text, "transfer_call", {})
     if not text:
@@ -127,6 +138,7 @@ async def _build(refer, workflow, *, text="", tts=None):
         idle_timeout=60,
         function_call_mute=True,
         transport=PlayoutTransport(),
+        **kwargs,
     )
     state = call.failure_exits.state
     state.playback_start_timeout = START_TIMEOUT
@@ -263,6 +275,79 @@ async def test_stuck_announcement_does_not_hold_the_refer(
     assert not call.failure_exits.state.tts_unavailable
 
 
+async def _with_earlier(call, earlier, config, **kwargs):
+    """The transfer, with another sentence queued just ahead of it."""
+    queue_frame = call.task.queue_frame
+    original = custom_tools.execute_cold_transfer
+
+    async def handle_after_earlier(*args, **kwargs):
+        await queue_frame(TTSSpeakFrame(earlier))
+        return await original(*args, **kwargs)
+
+    with patch.object(custom_tools, "execute_cold_transfer", handle_after_earlier):
+        await _transfer(call, config, **kwargs)
+
+
+async def test_announcement_behind_stuck_speech_is_given_up(
+    refer, three_node_workflow_no_variable_extraction
+):
+    """The earlier sentence starts only after its wait has run out: it is not
+    waited for as if it were the announcement, which is not queued."""
+    earlier = "這句話很晚才播"
+    call = await _build(
+        refer,
+        three_node_workflow_no_variable_extraction,
+        tts=ScriptedTTS(marker=earlier, first_audio_delay=START_TIMEOUT + 0.3),
+    )
+    call.failure_exits.state.output_drain = 0.0
+    await _with_earlier(call, earlier, _config(), reply=False)
+
+    [sent] = refer.calls
+    assert START_TIMEOUT <= sent.at - call.tool_called < START_TIMEOUT + SLACK
+    assert ANNOUNCEMENT not in call.tts.received_texts
+
+
+@pytest.mark.parametrize("when", ["before-it-is-queued", "before-it-starts"])
+async def test_tts_error_gives_up_the_announcement_at_once(
+    refer, three_node_workflow_no_variable_extraction, when
+):
+    tts = ScriptedTTS(marker=ANNOUNCEMENT[:4], mode="hang")
+    call = await _build(refer, three_node_workflow_no_variable_extraction, tts=tts)
+    state = call.failure_exits.state
+    state.playback_start_timeout = 3.0
+    state.output_drain = 0.0
+    if when == "before-it-is-queued":
+        state.tts_unavailable = True
+
+    async def meanwhile():
+        if when == "before-it-starts":
+            await until(lambda: ANNOUNCEMENT in call.tts.received_texts)
+            await asyncio.sleep(0.1)
+            await call.tts.push_error("mock TTS failure")
+
+    await _transfer(call, _config(), meanwhile=meanwhile, reply=False)
+
+    [sent] = refer.calls
+    assert sent.dialtone is True
+    assert sent.at - call.tool_called < 0.1 + 2 * SLACK
+
+
+async def test_tts_error_does_not_cost_a_recorded_announcement(
+    refer, three_node_workflow_no_variable_extraction
+):
+    call = await _build(refer, three_node_workflow_no_variable_extraction)
+    call.failure_exits.state.tts_unavailable = True
+    call.engine.set_fetch_recording_audio(
+        AsyncMock(return_value=types.SimpleNamespace(audio=RECORDED, transcript="轉接"))
+    )
+    await _transfer(
+        call, _config(messageType="audio", audioRecordingId="7"), reply=False
+    )
+
+    [sent] = refer.calls
+    assert RECORDED in sent.heard
+
+
 async def test_speech_still_to_come_is_not_taken_for_the_announcement(
     refer, three_node_workflow_no_variable_extraction
 ):
@@ -271,17 +356,9 @@ async def test_speech_still_to_come_is_not_taken_for_the_announcement(
     earlier = "這句話還沒播完"
     tts = ScriptedTTS(marker=earlier, first_audio_delay=0.3, duration_ms=480)
     call = await _build(refer, three_node_workflow_no_variable_extraction, tts=tts)
-    queue_frame = call.task.queue_frame
-
-    async def handle_after_earlier(config, *args, **kwargs):
-        await queue_frame(TTSSpeakFrame(earlier))
-        return await original(config, *args, **kwargs)
-
-    original = custom_tools.execute_cold_transfer
     # Without the drain, the REFER follows the last utterance waited for.
     call.failure_exits.state.output_drain = 0.0
-    with patch.object(custom_tools, "execute_cold_transfer", handle_after_earlier):
-        await _transfer(call, _config())
+    await _with_earlier(call, earlier, _config())
 
     [sent] = refer.calls
     spoken_by_then = [at for at in call.recording.times("bot_stopped") if at < sent.at]
@@ -323,18 +400,100 @@ async def test_after_hours_alternate_queue_gets_the_tone_without_announcement(
     refer, three_node_workflow_no_variable_extraction
 ):
     call = await _build(refer, three_node_workflow_no_variable_extraction)
-    await _transfer(
-        call,
-        _config(
-            schedule=CLOSED,
-            afterHoursAction="alternate_queue",
-            alternateDestination=NIGHT,
-        ),
-    )
+    await _transfer(call, _after_hours())
 
     [sent] = refer.calls
     assert (sent.to, sent.dialtone) == (NIGHT, True)
     assert ANNOUNCEMENT not in call.tts.received_texts
+
+
+async def test_alternate_queue_waits_for_what_the_ai_just_said(
+    refer, three_node_workflow_no_variable_extraction
+):
+    """Down to what is still in the output buffer: the dial tone comes after."""
+    call = await _build(
+        refer, three_node_workflow_no_variable_extraction, text="好的，請稍等。"
+    )
+    await _transfer(call, _after_hours())
+
+    [sent] = refer.calls
+    assert sent.to == NIGHT
+    assert sent.heard.count(OTHER) == 2  # greeting and reply
+    assert ANNOUNCEMENT not in call.tts.received_texts
+
+
+async def test_stuck_speech_does_not_hold_the_alternate_queue_refer(
+    refer, three_node_workflow_no_variable_extraction
+):
+    earlier = "這句話播不出來"
+    call = await _build(
+        refer,
+        three_node_workflow_no_variable_extraction,
+        tts=ScriptedTTS(marker=earlier, mode="hang"),
+    )
+    call.failure_exits.state.output_drain = 0.0
+    await _with_earlier(call, earlier, _after_hours(), reply=False)
+
+    [sent] = refer.calls
+    assert START_TIMEOUT <= sent.at - call.tool_called < START_TIMEOUT + SLACK
+
+
+async def test_pressing_0_after_hours_does_not_wait_for_what_it_cut_off(
+    refer, three_node_workflow_no_variable_extraction
+):
+    call = await _build(
+        refer,
+        three_node_workflow_no_variable_extraction,
+        press0_config=_after_hours(),
+    )
+
+    async def script(call):
+        await seen(call, "bot_stopped")
+        await until(lambda: OTHER in call.transport.source.heard())
+        call.engine._current_node.allow_interrupt = True
+        await call.task.queue_frame(TTSSpeakFrame("這句話被按 0 打斷。"))
+        await seen(call, "bot_started", 2)
+        pressed = time.monotonic()
+        await call.caller.push_frame(InputDTMFFrame(button=KeypadEntry.ZERO))
+        await until(lambda: refer.calls, timeout=5)
+        call.waited = refer.calls[0].at - pressed
+        await call.engine.end_call_with_reason("test", abort_immediately=True)
+
+    await run_idle_call(call, script=script)
+
+    [sent] = refer.calls
+    assert (sent.to, sent.dialtone) == (NIGHT, True)
+    assert call.waited < SLACK
+
+
+@pytest.mark.parametrize("hours", ["open", "alternate-queue"])
+@pytest.mark.parametrize("over", ["caller-left", "ended"])
+async def test_call_over_while_waiting_sends_no_refer(
+    refer, three_node_workflow_no_variable_extraction, hours, over
+):
+    """No REFER, no failed transfer on record; a caller who left ends the call
+    the way it does during a REFER."""
+    call = await _build(
+        refer, three_node_workflow_no_variable_extraction, text="好的，請稍等。"
+    )
+
+    async def meanwhile():
+        await seen(call, "bot_stopped", 2)
+        if over == "caller-left":
+            call.engine._livekit_caller_left = True  # as the hangup handler does
+        else:
+            await call.engine.end_call_with_reason("call_duration_exceeded")
+
+    config = _config() if hours == "open" else _after_hours()
+    await _transfer(call, config, meanwhile=meanwhile, reply=False)
+
+    assert refer.calls == []
+    assert [o for o in refer.outcomes if "transfer" in o] == []
+    [ended] = [e[2] for e in call.recording.events if e[0] == "end_call"][:1]
+    assert ended == (
+        "user_hangup" if over == "caller-left" else "call_duration_exceeded"
+    )
+    assert call.llm.get_current_step() == 2  # nothing more to say to nobody
 
 
 async def test_all_three_triggers_ask_for_the_dial_tone(

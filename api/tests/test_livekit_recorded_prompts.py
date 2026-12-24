@@ -445,6 +445,49 @@ async def test_unplayed_transfer_recording_still_gets_the_end_recording(
     assert _pcm("end") in exits.heard["bye"]
 
 
+@pytest.mark.parametrize("over", ["caller-left", "ended"])
+async def test_call_over_during_the_transfer_recording(
+    recordings, exits, monkeypatch, three_node_workflow_no_variable_extraction, over
+):
+    """No REFER, no end prompt, and nothing recorded as a failed transfer."""
+    call = exits.call = await _live_call(three_node_workflow_no_variable_extraction)
+    events = []
+    log_event = sn.log_event
+
+    def noted(event, **fields):
+        events.append(event)
+        log_event(event, **fields)
+
+    monkeypatch.setattr(sn, "log_event", noted)
+    bounded = []
+
+    async def force_end(*args):
+        bounded.append(args)
+
+    monkeypatch.setattr(sn, "_force_end_after_deadline", force_end)
+
+    async def script(call):
+        await _tts_429(call)
+        await seen(call, "bot_started", 2)
+        if over == "caller-left":
+            call.engine._livekit_caller_left = True  # as the hangup handler does
+        else:
+            await call.engine.end_call_with_reason("call_duration_exceeded")
+        await until(lambda: not call.engine._livekit_transfer_in_progress, timeout=5)
+        await asyncio.sleep(0.2)
+
+    await _after_greeting(call, script)
+
+    assert exits.log == []
+    assert events == ["safetynet.triggered"]
+    [reason, *_] = [e[2] for e in call.recording.events if e[0] == "end_call"]
+    assert reason == (
+        "user_hangup" if over == "caller-left" else "call_duration_exceeded"
+    )
+    # A graceful end somebody else started is bounded, as when it came first.
+    assert len(bounded) == (0 if over == "caller-left" else 1)
+
+
 async def test_unavailable_recordings_leave_the_exit_as_it_was(
     exits, logs, monkeypatch, three_node_workflow_no_variable_extraction
 ):

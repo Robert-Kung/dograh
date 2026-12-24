@@ -30,6 +30,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.transports.base_output import BaseOutputTransport
 
+from api.services.pipecat.empty_llm_turn_fallback import CallerBargeInFrame
 from api.services.pipecat.livekit_failure_exits import CallFailureState
 from api.services.pipecat.livekit_owed_reply import (
     ANSWER_AGAIN_PROMPT,
@@ -222,6 +223,27 @@ async def test_one_moment_please_is_not_the_reply(wire):
     assert wire.now == CUT
 
 
+async def test_a_tool_call_released_by_the_noise_brings_the_reply(wire):
+    """The noise cut the text ahead of the call. The result may be there before
+    the turn has ended, so the running tool alone does not tell."""
+    _, aggregator = _hooked(wire)
+    await wire.asks()
+    await wire.says(LLMTextFrame("請稍候。"), LLMFullResponseEndFrame())
+    await wire.noise()
+    assert wire.now == CUT
+
+    await wire.says(_started("c1"), _result())
+    assert wire.now == OWED
+    await aggregator.turn_ends()
+    assert aggregator.asked == []
+
+    # What comes of the result is a reply like any other.
+    await wire.asks()
+    await wire.noise()
+    await aggregator.turn_ends()
+    assert aggregator.asked == ASKED
+
+
 async def test_empty_response_is_played_with_its_fallback(wire):
     await wire.asks()
     end = await wire.responds(text="…")
@@ -292,6 +314,16 @@ async def test_interruption_outside_a_user_turn_is_somebody_elses(wire):
     assert wire.now == NOTHING
 
 
+async def test_pressing_0_settles_it_in_an_open_user_turn_too(wire):
+    await wire.asks()
+    await wire.takes(UserStartedSpeakingFrame(), InterruptionFrame())
+    assert wire.now == CUT
+
+    await wire.takes(CallerBargeInFrame(), InterruptionFrame())
+
+    assert wire.now == NOTHING
+
+
 @pytest.mark.parametrize("ours", [True, False])
 async def test_our_request_overtaken_by_the_next_turn_is_stopped(wire, ours):
     """The turn's interruption passed it on the way to the LLM and stopped
@@ -333,19 +365,18 @@ async def test_a_turn_with_words_keeps_its_own_request(wire):
 class FakeAggregator:
     def __init__(self):
         self.handlers = {}
-        self.context = LLMContext()
+        self.context = LLMContext([{"role": "user", "content": "請問營業時間？"}])
         self.asked = []
         self._user_turn_controller = types.SimpleNamespace(has_active_user_turn=False)
 
     def event_handler(self, name):
         return lambda handler: self.handlers.setdefault(name, handler)
 
-    def add_messages(self, messages):
-        self.asked.extend(messages)
-
     async def push_frame(self, frame):
-        assert isinstance(frame, AnswerAgainFrame) and frame.context is self.context
-        self.asked.append("run")
+        assert isinstance(frame, AnswerAgainFrame)
+        # The conversation, and the prompt for this request only.
+        assert frame.context.messages[:-1] == self.context.messages
+        self.asked.append(frame.context.messages[-1])
 
     async def turn_ends(self, content=""):
         await self.handlers["on_user_turn_stopped"](
@@ -365,7 +396,7 @@ def _hooked(wire, *, external_turns=False):
     return engine, aggregator
 
 
-ASKED = [{"role": "user", "content": ANSWER_AGAIN_PROMPT}, "run"]
+ASKED = [{"role": "user", "content": ANSWER_AGAIN_PROMPT}]
 
 
 @pytest.mark.parametrize("content", ["", "  \n", None])

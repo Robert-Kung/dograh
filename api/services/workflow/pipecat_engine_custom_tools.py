@@ -1182,7 +1182,9 @@ class CustomToolManager:
                 await self._play_config_message(config)
             else:
                 await state.announce_before_refer(
-                    self._engine, lambda: self._play_config_message(config)
+                    self._engine,
+                    lambda: self._play_config_message(config),
+                    synthesized=config.get("messageType") == "custom",
                 )
 
         result = await execute_cold_transfer(

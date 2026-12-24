@@ -59,8 +59,9 @@ def build_pipeline(
         failure_state: Optional CallFailureState (LiveKit). When provided,
             gates directly before and after the LLM stop it once the call is
             being transferred, final transcripts are kept through interruptions
-            from the STT on, and the empty-turn fallback stays quiet while the
-            caller has the turn.
+            from the STT on, and, on calls that answer again after a wordless
+            turn, the empty-turn fallback stays quiet while the caller has the
+            turn.
         empty_turn_phase: Optional engine query (``PipecatEngine.empty_turn_phase``)
             handed to the empty-turn fallback, so an empty turn at the end node
             gets a farewell instead of a re-prompt.
@@ -87,7 +88,9 @@ def build_pipeline(
     # Continue with the rest of the pipeline
     post_llm = [
         EmptyLLMTurnFallbackProcessor(
-            phase=empty_turn_phase, quiet_in_user_turn=failure_state is not None
+            phase=empty_turn_phase,
+            quiet_in_user_turn=failure_state is not None
+            and failure_state.answers_again,
         ),
         pipeline_engine_callback_processor,
     ]

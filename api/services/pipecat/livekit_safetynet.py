@@ -540,7 +540,10 @@ async def midcall_safetynet(
             workflow_run_id=workflow_run_id,
         )
 
-        from api.services.pipecat.livekit_transfer_flow import execute_cold_transfer
+        from api.services.pipecat.livekit_transfer_flow import (
+            CALL_OVER_REASON,
+            execute_cold_transfer,
+        )
 
         # A stalled LLM stream would hold the prompt and the REFER back. Not
         # ahead of a recorded prompt: that one interrupts for itself, and this
@@ -589,6 +592,10 @@ async def midcall_safetynet(
             # the call (livekit-event-wiring 設計 B): nobody to announce to,
             # and not a safetynet termination (review D-09).
             logger.info(f"safetynet transfer ended by caller hangup for {room_name}")
+            return None
+        if result.get("reason") == CALL_OVER_REASON:
+            # Something else ended the call during the prompt: as at the top.
+            spawn(_force_end_after_deadline(engine, room_name, workflow_run_id))
             return None
         log_event(
             "safetynet.transfer_failed",

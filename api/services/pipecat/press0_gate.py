@@ -16,6 +16,7 @@ from loguru import logger
 from api.enums import WorkflowRunMode
 from api.services.pipecat.empty_llm_turn_fallback import CallerBargeInFrame
 from api.services.pipecat.livekit_transfer_flow import (
+    CALL_OVER_REASON,
     execute_cold_transfer,
     note_transfer_attempt,
 )
@@ -136,10 +137,11 @@ class Press0Gate(FrameProcessor):
         # A genuine failure (e.g. REFER rejected) leaves the call up but with no
         # spoken feedback — unlike the voice path, DTMF has no LLM turn to inform
         # the caller. Announce a fallback so they are never left in silence (C4).
-        # already_transferring is skipped: the concurrent trigger is handling it.
+        # already_transferring is skipped: the concurrent trigger is handling it;
+        # so is a call that ended before the REFER.
         if (
             result.get("status") == "failed"
-            and result.get("reason") != "already_transferring"
+            and result.get("reason") not in ("already_transferring", CALL_OVER_REASON)
             # caller left mid-transfer: the flow already ended the call
             and getattr(self._engine, "_livekit_caller_left", False) is not True
         ):
