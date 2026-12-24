@@ -594,8 +594,22 @@ async def midcall_safetynet(
             logger.info(f"safetynet transfer ended by caller hangup for {room_name}")
             return None
         if result.get("reason") == CALL_OVER_REASON:
-            # Something else ended the call during the prompt: as at the top.
+            # Something else ended the call during the prompt: bounded as at the
+            # top, and on record as ours — the AI did not complete this call.
             spawn(_force_end_after_deadline(engine, room_name, workflow_run_id))
+            log_event(
+                "safetynet.terminated",
+                room_name=room_name,
+                reason=reason,
+                workflow_run_id=workflow_run_id,
+                elapsed_ms=_elapsed(),
+            )
+            await record_call_outcome(
+                engine,
+                workflow_run_id,
+                outcome="safetynet_terminated",
+                transfer_reason="safetynet",
+            )
             return None
         log_event(
             "safetynet.transfer_failed",

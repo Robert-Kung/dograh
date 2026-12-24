@@ -496,9 +496,10 @@ class CallFailureState:
         ``queue_prompt`` queues the configured text or recording and returns
         whether there was one. Whatever the bot is still saying is waited out
         first, so it is not taken for the announcement (nor covered by the
-        REFER's dial tone when there is no announcement); if that is stuck, the
-        announcement behind it is given up too. ``synthesized``: it needs the
-        TTS, so a TTS error before it starts gives it up at once. Bounded by the
+        REFER's dial tone when there is no announcement); if that is stuck, a
+        synthesized announcement behind it is given up too. ``synthesized``: it
+        needs the TTS, so a TTS error before it starts gives it up at once; a
+        recording goes straight to the output and is played in either case. Bounded by the
         playback timeouts only: the caller speaking does not call it off —
         the tool call mutes them, but their VAD frames still reach the
         tracker. Unlike :meth:`speak_prompt` a timeout does not condemn TTS:
@@ -516,7 +517,7 @@ class CallFailureState:
                     and tracker.started == started_mark
                 )
 
-            if not spoken_out or tts_failed():
+            if (synthesized and not spoken_out) or tts_failed():
                 why = "TTS error" if spoken_out else "speech ahead of it is stuck"
                 logger.warning(f"transfer announcement given up ({why}); REFER now")
             # A recording is fetched first; that must not hold the REFER.

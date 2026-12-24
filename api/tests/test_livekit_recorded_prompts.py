@@ -449,7 +449,17 @@ async def test_unplayed_transfer_recording_still_gets_the_end_recording(
 async def test_call_over_during_the_transfer_recording(
     recordings, exits, monkeypatch, three_node_workflow_no_variable_extraction, over
 ):
-    """No REFER, no end prompt, and nothing recorded as a failed transfer."""
+    """No REFER and no end prompt. A call something else ended is still on record
+    as the safetynet's, not as completed by the AI."""
+    from api.services.observability import call_outcome
+
+    outcomes = []
+
+    async def record(*args, outcome, **kwargs):
+        outcomes.append(outcome)
+
+    monkeypatch.setattr(call_outcome, "record_call_outcome", record)
+    monkeypatch.setattr(sn, "record_call_outcome", record)
     call = exits.call = await _live_call(three_node_workflow_no_variable_extraction)
     events = []
     log_event = sn.log_event
@@ -479,7 +489,13 @@ async def test_call_over_during_the_transfer_recording(
     await _after_greeting(call, script)
 
     assert exits.log == []
-    assert events == ["safetynet.triggered"]
+    ours = [o for o in outcomes if "transfer" in o or "safetynet" in o]
+    if over == "caller-left":
+        assert events == ["safetynet.triggered"]
+        assert ours == ["transfer_failed:safetynet"]
+    else:
+        assert events == ["safetynet.triggered", "safetynet.terminated"]
+        assert ours == ["transfer_failed:safetynet", "safetynet_terminated"]
     [reason, *_] = [e[2] for e in call.recording.events if e[0] == "end_call"]
     assert reason == (
         "user_hangup" if over == "caller-left" else "call_duration_exceeded"

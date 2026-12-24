@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
 )
 
+from api.services.observability import call_events
 from api.services.pipecat.livekit_failure_exits import OUTPUT_DRAIN_SECONDS
 from api.services.workflow import pipecat_engine_custom_tools as custom_tools
 from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
@@ -396,6 +397,26 @@ async def test_caller_noise_does_not_cut_the_announcement_short(
     assert SPOKEN in sent.heard
 
 
+async def test_stuck_speech_does_not_cost_a_recorded_announcement(
+    refer, three_node_workflow_no_variable_extraction
+):
+    """A recording goes straight to the output, past the TTS that is stuck."""
+    earlier = "這句話播不出來"
+    call = await _build(
+        refer,
+        three_node_workflow_no_variable_extraction,
+        tts=ScriptedTTS(marker=earlier, mode="hang"),
+    )
+    call.engine.set_fetch_recording_audio(
+        AsyncMock(return_value=types.SimpleNamespace(audio=RECORDED, transcript="轉接"))
+    )
+    config = _config(messageType="audio", audioRecordingId="7")
+    await _with_earlier(call, earlier, config, reply=False)
+
+    [sent] = refer.calls
+    assert RECORDED in sent.heard
+
+
 async def test_after_hours_alternate_queue_gets_the_tone_without_announcement(
     refer, three_node_workflow_no_variable_extraction
 ):
@@ -438,20 +459,25 @@ async def test_stuck_speech_does_not_hold_the_alternate_queue_refer(
     assert START_TIMEOUT <= sent.at - call.tool_called < START_TIMEOUT + SLACK
 
 
-async def test_pressing_0_after_hours_does_not_wait_for_what_it_cut_off(
-    refer, three_node_workflow_no_variable_extraction
+@pytest.mark.parametrize("interruptible", [True, False])
+async def test_pressing_0_after_hours_does_not_wait_for_the_bot(
+    refer, three_node_workflow_no_variable_extraction, interruptible
 ):
+    """Cut off by the key press or, on a node that cannot be interrupted, still
+    talking: the caller asked for a human, the REFER goes out."""
+    sentence = "這句話很長，按 0 的時候還在說。"
     call = await _build(
         refer,
         three_node_workflow_no_variable_extraction,
         press0_config=_after_hours(),
+        tts=ScriptedTTS(marker=sentence, duration_ms=3000),
     )
 
     async def script(call):
         await seen(call, "bot_stopped")
         await until(lambda: OTHER in call.transport.source.heard())
-        call.engine._current_node.allow_interrupt = True
-        await call.task.queue_frame(TTSSpeakFrame("這句話被按 0 打斷。"))
+        call.engine._current_node.allow_interrupt = interruptible
+        await call.task.queue_frame(TTSSpeakFrame(sentence))
         await seen(call, "bot_started", 2)
         pressed = time.monotonic()
         await call.caller.push_frame(InputDTMFFrame(button=KeypadEntry.ZERO))
@@ -469,10 +495,13 @@ async def test_pressing_0_after_hours_does_not_wait_for_what_it_cut_off(
 @pytest.mark.parametrize("hours", ["open", "alternate-queue"])
 @pytest.mark.parametrize("over", ["caller-left", "ended"])
 async def test_call_over_while_waiting_sends_no_refer(
-    refer, three_node_workflow_no_variable_extraction, hours, over
+    refer, monkeypatch, three_node_workflow_no_variable_extraction, hours, over
 ):
-    """No REFER, no failed transfer on record; a caller who left ends the call
-    the way it does during a REFER."""
+    """No REFER and no alert; on record as a transfer that did not happen, so the
+    missed-call list still has the caller. A caller who left ends the call the
+    way it does during a REFER."""
+    alerts = []
+    monkeypatch.setattr(call_events, "emit", lambda event, **_: alerts.append(event))
     call = await _build(
         refer, three_node_workflow_no_variable_extraction, text="好的，請稍等。"
     )
@@ -488,7 +517,10 @@ async def test_call_over_while_waiting_sends_no_refer(
     await _transfer(call, config, meanwhile=meanwhile, reply=False)
 
     assert refer.calls == []
-    assert [o for o in refer.outcomes if "transfer" in o] == []
+    assert [o for o in refer.outcomes if "transfer" in o] == [
+        "transfer_failed:voice_tool"
+    ]
+    assert not [e for e in alerts if e.startswith("transfer")]
     [ended] = [e[2] for e in call.recording.events if e[0] == "end_call"][:1]
     assert ended == (
         "user_hangup" if over == "caller-left" else "call_duration_exceeded"

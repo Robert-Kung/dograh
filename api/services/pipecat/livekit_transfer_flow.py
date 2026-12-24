@@ -486,13 +486,16 @@ async def execute_cold_transfer(
                 # judge, so the raw value would otherwise reach transfer_to.
                 # The caller's REFER wait gets the same dial tone as the
                 # business-hours branch (5.1 review R3; design D9) — once they
-                # have heard out what the bot is saying (nothing, if pressing 0
-                # cut it off). Realtime calls track no playback.
+                # have heard out what the AI said with its tool call. Not for
+                # press-0: the caller cut the bot off, or would have to sit
+                # through a sentence that cannot be interrupted. Realtime calls
+                # track no playback.
                 state = getattr(engine, "_failure_state", None)
-                if state is not None and not await still_on_after(
+                wait = state is not None and transfer_reason == "voice_tool"
+                if wait and not await still_on_after(
                     lambda: state.finish_speaking(engine), bounded=True
                 ):
-                    return _call_over(room_name)
+                    return await _call_over(engine, room_name, transfer_reason)
                 return await _do_refer(
                     engine,
                     room_name,
@@ -552,7 +555,7 @@ async def execute_cold_transfer(
             if before_refer is not None and not await still_on_after(
                 before_refer, bounded=before_refer_bounded
             ):
-                return _call_over(room_name)
+                return await _call_over(engine, room_name, transfer_reason)
             return await _do_refer(
                 engine, room_name, destination, lk, transfer_reason, play_dialtone
             )
@@ -603,10 +606,26 @@ async def execute_cold_transfer(
             engine._livekit_transfer_in_progress = False
 
 
-def _call_over(room_name: str) -> dict:
-    """Nobody left to transfer: no REFER, no event and no outcome.
-    :func:`_settle_after_transfer` ends the call if the caller left."""
+async def _call_over(engine, room_name: str, transfer_reason: str) -> dict:
+    """Nobody left to transfer: no REFER and no alert. The outcome is recorded
+    all the same — the caller was on their way to a human and got none, and an
+    unmarked call would read as completed by the AI and drop off the missed-call
+    list. :func:`_settle_after_transfer` ends the call if the caller left."""
+    from api.services.observability.call_outcome import record_call_outcome
+    from pipecat.utils.run_context import get_current_run_id
+
     logger.info(f"call over before the REFER for {room_name}; not transferring")
+    try:
+        run_id = get_current_run_id()
+        workflow_run_id = int(run_id) if run_id is not None else None
+    except (TypeError, ValueError):
+        workflow_run_id = None
+    await record_call_outcome(
+        engine,
+        workflow_run_id,
+        outcome=f"transfer_failed:{transfer_reason}",
+        transfer_reason=transfer_reason,
+    )
     return {
         "status": "failed",
         "action": "transfer_failed",
