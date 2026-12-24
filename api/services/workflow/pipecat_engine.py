@@ -212,6 +212,10 @@ class PipecatEngine:
         # output, bypassing STT (set via set_transport_output from _run_pipeline)
         self._transport_output = None
 
+        # The call's livekit_failure_exits.CallFailureState (set via
+        # set_failure_state from _run_pipeline); None off cascaded LIVEKIT.
+        self._failure_state = None
+
         # Recording audio fetcher (set via set_fetch_recording_audio from _run_pipeline)
         self._fetch_recording_audio = None
 
@@ -1340,6 +1344,11 @@ class PipecatEngine:
         going straight to the caller.
         """
         self._transport_output = transport_output
+
+    def set_failure_state(self, failure_state) -> None:
+        """Share the call's failure-exit state: the transfer tool plays its
+        announcement out against the playback progress it tracks."""
+        self._failure_state = failure_state
 
     def set_fetch_recording_audio(self, fetch_fn) -> None:
         """Set the recording audio fetcher callback."""

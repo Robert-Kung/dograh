@@ -46,6 +46,7 @@ class FakeEngine:
         self.workflow = types.SimpleNamespace(start_node_id="start")
         self._call_context_vars = {}
         self.cleanup = AsyncMock()
+        self._failure_state = None
 
     def node_has_greeting(self, node_id):
         return False

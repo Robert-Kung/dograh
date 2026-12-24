@@ -35,6 +35,7 @@ TRANSFERRED = EndTaskReason.TRANSFER_CALL.value
 # Short playback timeouts so the timeout cases run in well under a second.
 START_TIMEOUT = 0.2
 GAP_TIMEOUT = 0.15
+OUTPUT_DRAIN = 0.02
 # tts="delayed": a healthy TTS's time to first byte, well inside START_TIMEOUT.
 TTS_FIRST_BYTE = 0.05
 
@@ -130,7 +131,9 @@ def make_call(services, refer, *, tts="healthy"):
     from api.enums import WorkflowRunMode
 
     state = CallFailureState(
-        playback_start_timeout=START_TIMEOUT, playback_gap_timeout=GAP_TIMEOUT
+        playback_start_timeout=START_TIMEOUT,
+        playback_gap_timeout=GAP_TIMEOUT,
+        output_drain=OUTPUT_DRAIN,
     )
     stt = FakeSTT(refer.order)
     state.attach_stt(stt)

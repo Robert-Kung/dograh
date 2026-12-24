@@ -1,3 +1,4 @@
+import pytest
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.turns.user_start import (
     ExternalUserTurnStartStrategy,
@@ -14,6 +15,7 @@ from api.services.configuration.registry import ServiceProviders
 from api.services.pipecat.run_pipeline import (
     DEFAULT_USER_TURN_STOP_TIMEOUT,
     EXTERNAL_TURN_USER_STOP_TIMEOUT,
+    LIVEKIT_USER_TURN_STOP_TIMEOUT_SECS,
     _create_realtime_user_turn_config,
     _resolve_user_turn_stop_timeout,
 )
@@ -100,4 +102,41 @@ def test_workflow_config_can_override_user_turn_stop_timeout():
             uses_external_turns=True,
         )
         == 12.5
+    )
+
+
+@pytest.mark.parametrize(
+    "run_configs, call, expected",
+    [
+        ({}, {"livekit_call": True}, LIVEKIT_USER_TURN_STOP_TIMEOUT_SECS),
+        ({}, {"livekit_call": False}, DEFAULT_USER_TURN_STOP_TIMEOUT),
+        (
+            {},
+            {"livekit_call": True, "is_realtime": True},
+            DEFAULT_USER_TURN_STOP_TIMEOUT,
+        ),
+        (
+            {},
+            {"livekit_call": True, "uses_external_turns": True},
+            EXTERNAL_TURN_USER_STOP_TIMEOUT,
+        ),
+        (
+            {},
+            {"livekit_call": True, "turn_stop_strategy": "turn_analyzer"},
+            DEFAULT_USER_TURN_STOP_TIMEOUT,
+        ),
+        ({"user_turn_stop_timeout": 4}, {"livekit_call": True}, 4.0),
+    ],
+    ids=["livekit", "web", "realtime", "external", "turn-analyzer", "workflow"],
+)
+def test_only_a_cascaded_livekit_call_gets_the_short_stop_timeout(
+    run_configs, call, expected
+):
+    """livekit-silent-gaps D4."""
+    assert LIVEKIT_USER_TURN_STOP_TIMEOUT_SECS == 2.0
+    assert (
+        _resolve_user_turn_stop_timeout(
+            run_configs, **{"uses_external_turns": False, **call}
+        )
+        == expected
     )

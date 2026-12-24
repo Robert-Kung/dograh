@@ -421,3 +421,47 @@ async def test_without_phase_output_matches_explicit_conversation():
 
     assert describe(plain_pushed) == describe(injected_pushed)
     assert _texts(plain_pushed) == [EMPTY_LLM_TURN_FALLBACK_TEXT] * 2
+
+
+# --- quiet_in_user_turn (livekit-silent-gaps) ---------------------------------
+
+
+@pytest.mark.parametrize("quiet", [True, False])
+async def test_response_start_overtaken_by_the_barge_in_marker(quiet):
+    """The marker is a system frame and passes a response start pushed in the
+    same instant. Where wordless turns are made up for (cascaded LIVEKIT) the
+    open user turn is what tells; elsewhere it stays as it was."""
+    proc, pushed = _processor(quiet_in_user_turn=quiet)
+    await _feed(
+        proc,
+        UserStartedSpeakingFrame(),
+        LLMFullResponseStartFrame(),
+        LLMFullResponseEndFrame(),
+    )
+    assert len(_fallbacks(pushed)) == (0 if quiet else 1)
+
+
+async def test_quiet_only_while_the_caller_has_the_turn():
+    proc, pushed = _processor(quiet_in_user_turn=True)
+    await _feed(
+        proc,
+        UserStartedSpeakingFrame(),
+        LLMFullResponseStartFrame(),
+        LLMFullResponseEndFrame(),
+        UserStoppedSpeakingFrame(),
+        LLMFullResponseStartFrame(),
+        LLMFullResponseEndFrame(),
+    )
+    assert [f.text for f in _fallbacks(pushed)] == [EMPTY_LLM_TURN_FALLBACK_TEXT]
+
+
+async def test_end_node_farewell_is_said_over_an_open_user_turn():
+    """The call is ending: nothing else would tell the caller."""
+    proc, pushed = _processor(quiet_in_user_turn=True, phase=lambda: PHASE_END_NODE)
+    await _feed(
+        proc,
+        UserStartedSpeakingFrame(),
+        LLMFullResponseStartFrame(),
+        LLMFullResponseEndFrame(),
+    )
+    assert [f.text for f in _fallbacks(pushed)] == [END_NODE_FAREWELL_TEXT]

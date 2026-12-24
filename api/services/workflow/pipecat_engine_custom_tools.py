@@ -1171,6 +1171,22 @@ class CustomToolManager:
             )
             return
 
+        # livekit-silent-gaps D5: the announcement plays out before the REFER,
+        # and the caller hears LiveKit's dial tone while it is pending, as with
+        # press-0 and the safetynet. A realtime call tracks no playback (no
+        # failure state) and keeps the queue-and-go behavior.
+        state = self._engine._failure_state
+
+        async def before_refer() -> None:
+            if state is None:
+                await self._play_config_message(config)
+            else:
+                await state.announce_before_refer(
+                    self._engine,
+                    lambda: self._play_config_message(config),
+                    synthesized=config.get("messageType") == "custom",
+                )
+
         result = await execute_cold_transfer(
             self._engine,
             room_name=room_name,
@@ -1179,7 +1195,9 @@ class CustomToolManager:
             after_hours_action=config.get("afterHoursAction"),
             alternate_destination=config.get("alternateDestination"),
             after_hours_message=config.get("afterHoursMessage"),
-            before_refer=lambda: self._play_config_message(config),
+            before_refer=before_refer,
+            before_refer_bounded=state is not None,
+            play_dialtone=state is not None,
             transfer_reason="voice_tool",
             queue_health_config=config,
             unavailable_message=config.get("transferUnavailableMessage"),

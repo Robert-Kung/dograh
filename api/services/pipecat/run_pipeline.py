@@ -21,6 +21,7 @@ from api.services.pipecat.event_handlers import (
     register_event_handlers,
 )
 from api.services.pipecat.in_memory_buffers import InMemoryLogsBuffer
+from api.services.pipecat.livekit_owed_reply import answer_again_after_empty_turns
 from api.services.pipecat.pipeline_builder import (
     build_pipeline,
     build_realtime_pipeline,
@@ -104,6 +105,11 @@ ensure_tracing()
 
 DEFAULT_USER_TURN_STOP_TIMEOUT = 5.0
 EXTERNAL_TURN_USER_STOP_TIMEOUT = 30.0
+# On a LIVEKIT call a turn without words is over this long after the sound
+# stopped or the last interim transcript, whichever is later. Measured
+# (livekit-silent-gaps evidence/1.1.md): a final transcript comes at most
+# 1.47 s after the later of the two.
+LIVEKIT_USER_TURN_STOP_TIMEOUT_SECS = 2.0
 # Caller silence before the idle prompt; a workflow's run_configs
 # ("max_user_idle_timeout") can override it.
 DEFAULT_MAX_USER_IDLE_TIMEOUT_SECS = 10.0
@@ -128,12 +134,26 @@ def resolve_max_user_idle_timeout(run_configs: dict, *, livekit_call: bool) -> f
 
 
 def _resolve_user_turn_stop_timeout(
-    run_configs: dict, *, uses_external_turns: bool
+    run_configs: dict,
+    *,
+    uses_external_turns: bool,
+    livekit_call: bool = False,
+    is_realtime: bool = False,
+    turn_stop_strategy: str = "transcription",
 ) -> float:
+    """How long a user turn no strategy ends may stay open.
+
+    Shorter on a LIVEKIT call, where a turn without words has cost the caller a
+    reply (livekit-silent-gaps D4) — unless the workflow set its own, or turns
+    are not decided by silence: a speech-to-speech model, or the turn analyzer,
+    which waits out pauses itself.
+    """
     if "user_turn_stop_timeout" in run_configs:
         return float(run_configs["user_turn_stop_timeout"])
     if uses_external_turns:
         return EXTERNAL_TURN_USER_STOP_TIMEOUT
+    if livekit_call and not is_realtime and turn_stop_strategy != "turn_analyzer":
+        return LIVEKIT_USER_TURN_STOP_TIMEOUT_SECS
     return DEFAULT_USER_TURN_STOP_TIMEOUT
 
 
@@ -957,6 +977,9 @@ async def _run_pipeline_impl(
     user_turn_stop_timeout = _resolve_user_turn_stop_timeout(
         run_configs,
         uses_external_turns=uses_external_turns,
+        livekit_call=livekit_call,
+        is_realtime=is_realtime,
+        turn_stop_strategy=turn_stop_strategy,
     )
 
     user_params = LLMUserAggregatorParams(
@@ -991,6 +1014,13 @@ async def _run_pipeline_impl(
     from api.services.pipecat.livekit_safetynet import LiveKitFailureExits
 
     failure_exits = LiveKitFailureExits(workflow_run, stt, is_realtime=is_realtime)
+    engine.set_failure_state(failure_exits.state)
+    answer_again_after_empty_turns(
+        failure_exits,
+        engine,
+        user_context_aggregator,
+        external_turns=uses_external_turns,
+    )
 
     # Register user idle event handlers. On a LIVEKIT call the second idle
     # says a fixed goodbye before it ends the call (idle-hangup-farewell).

@@ -310,3 +310,45 @@ def test_the_idle_handler_gets_the_failure_exits():
 
     assert [ast.unparse(arg) for arg in create.args] == ["failure_exits"]
     assert build.lineno < create.lineno
+
+
+def test_the_engine_gets_the_failure_exits_state():
+    """livekit-silent-gaps D5: the transfer tool plays its announcement out
+    against the state the watchdog feeds."""
+    calls = _impl_calls()
+    [build] = calls["LiveKitFailureExits"]
+    [share] = calls["set_failure_state"]
+
+    assert [ast.unparse(arg) for arg in share.args] == ["failure_exits.state"]
+    assert build.lineno < share.lineno
+
+
+def test_lost_replies_are_answered_again_on_the_real_user_aggregator():
+    """livekit-silent-gaps D3, D4: ``_run_pipeline_impl`` hands over the call's
+    own exits, engine and aggregator, and the settings that decide where it
+    applies."""
+    calls = _impl_calls()
+    [hook] = calls["answer_again_after_empty_turns"]
+    [resolve] = calls["_resolve_user_turn_stop_timeout"]
+
+    assert [ast.unparse(arg) for arg in hook.args] == [
+        "failure_exits",
+        "engine",
+        "user_context_aggregator",
+    ]
+    assert _kwarg(hook, "external_turns") == "uses_external_turns"
+    for setting in (
+        "uses_external_turns",
+        "livekit_call",
+        "is_realtime",
+        "turn_stop_strategy",
+    ):
+        assert _kwarg(resolve, setting) == setting
+
+
+async def test_watchdog_watches_the_llm_that_talks_to_the_caller():
+    exits = LiveKitFailureExits(_run(), FakeSTT(), is_realtime=False)
+    llm = object()
+    watchdog = await exits.install_watchdog(types.SimpleNamespace(llm=llm), FakeTask())
+
+    assert watchdog._main_llm is llm

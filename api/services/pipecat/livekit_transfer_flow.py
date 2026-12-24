@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 # is still ringing gets cut by our own timeout (la-only-go-live D9).
 TRANSFER_SETTLE_TIMEOUT_SECONDS = 40.0
 TRANSFER_UNKNOWN_REASON = "transfer_unknown"
+# Result reason only, never an event or outcome: the call was over by the time
+# the bot had been heard out, so no REFER went out.
+CALL_OVER_REASON = "call_over"
 
 # The pipecat frame / enum and the SIP REFER primitive are imported lazily inside
 # the executor so the pure decision logic (plan_transfer / valid_destination)
@@ -439,6 +442,24 @@ async def execute_cold_transfer(
     settle_watchdog = asyncio.create_task(
         _transfer_settle_watchdog(engine, room_name, transfer_reason)
     )
+
+    async def still_on_after(
+        wait: Callable[[], Awaitable[None]], *, bounded: bool
+    ) -> bool:
+        """Run what comes ahead of the REFER; False when the caller left or the
+        call was ended meanwhile."""
+        nonlocal settle_watchdog
+        ending = getattr(engine, "_call_disposed", False) is True
+        if bounded:
+            settle_watchdog.cancel()
+        await wait()
+        if bounded:
+            settle_watchdog = asyncio.create_task(
+                _transfer_settle_watchdog(engine, room_name, transfer_reason)
+            )
+        ended = getattr(engine, "_call_disposed", False) is True and not ending
+        return not ended and getattr(engine, "_livekit_caller_left", False) is not True
+
     try:
         decision = await resolve_transfer_decision(
             schedule,
@@ -464,7 +485,17 @@ async def execute_cold_transfer(
                 # like every other dial path: valid_destination() strips only to
                 # judge, so the raw value would otherwise reach transfer_to.
                 # The caller's REFER wait gets the same dial tone as the
-                # business-hours branch (5.1 review R3; design D9).
+                # business-hours branch (5.1 review R3; design D9) — once they
+                # have heard out what the AI said with its tool call. Not for
+                # press-0: the caller cut the bot off, or would have to sit
+                # through a sentence that cannot be interrupted. Realtime calls
+                # track no playback.
+                state = getattr(engine, "_failure_state", None)
+                wait = state is not None and transfer_reason == "voice_tool"
+                if wait and not await still_on_after(
+                    lambda: state.finish_speaking(engine), bounded=True
+                ):
+                    return await _call_over(engine, room_name, transfer_reason)
                 return await _do_refer(
                     engine,
                     room_name,
@@ -521,14 +552,10 @@ async def execute_cold_transfer(
             decision = TransferDecision.AFTER_HOURS_BACK_TO_AI
 
         if decision is TransferDecision.REFER:
-            if before_refer is not None and before_refer_bounded:
-                settle_watchdog.cancel()
-                await before_refer()
-                settle_watchdog = asyncio.create_task(
-                    _transfer_settle_watchdog(engine, room_name, transfer_reason)
-                )
-            elif before_refer is not None:
-                await before_refer()
+            if before_refer is not None and not await still_on_after(
+                before_refer, bounded=before_refer_bounded
+            ):
+                return await _call_over(engine, room_name, transfer_reason)
             return await _do_refer(
                 engine, room_name, destination, lk, transfer_reason, play_dialtone
             )
@@ -577,6 +604,33 @@ async def execute_cold_transfer(
             logger.warning(f"transfer settle failed: {e}")
         finally:
             engine._livekit_transfer_in_progress = False
+
+
+async def _call_over(engine, room_name: str, transfer_reason: str) -> dict:
+    """Nobody left to transfer: no REFER and no alert. The outcome is recorded
+    all the same — the caller was on their way to a human and got none, and an
+    unmarked call would read as completed by the AI and drop off the missed-call
+    list. :func:`_settle_after_transfer` ends the call if the caller left."""
+    from api.services.observability.call_outcome import record_call_outcome
+    from pipecat.utils.run_context import get_current_run_id
+
+    logger.info(f"call over before the REFER for {room_name}; not transferring")
+    try:
+        run_id = get_current_run_id()
+        workflow_run_id = int(run_id) if run_id is not None else None
+    except (TypeError, ValueError):
+        workflow_run_id = None
+    await record_call_outcome(
+        engine,
+        workflow_run_id,
+        outcome=f"transfer_failed:{transfer_reason}",
+        transfer_reason=transfer_reason,
+    )
+    return {
+        "status": "failed",
+        "action": "transfer_failed",
+        "reason": CALL_OVER_REASON,
+    }
 
 
 async def _settle_after_transfer(engine) -> None:

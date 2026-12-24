@@ -27,6 +27,12 @@ LLM 的 input task 依序轉送，早於被取消那輪的 End 抵達。標記�
 其他直接 broadcast_interruption、沒有先送標記的來源不在此保證內。LLM 自然結束後
 對方才開口的空輪仍會補話（固有的競態窗口）。被插話的輪不改變連續空輪的計數。
 
+**來電者發言中不請對方再說（會補答的 LIVEKIT 通話，``quiet_in_user_turn``）。** 上面的標記是
+SystemFrame，會越過同一瞬間才送出的 LLMFullResponseStartFrame：標記先到、Start 後到，
+被取消的那輪就又像空輪。因此另記來電者的發言是否進行中，進行中不補再提示、也不改變
+計數；沒播出的回覆由 livekit_owed_reply 在發言結束後處理。結束節點的道別照補。其他
+模式沒有那個處理，維持原行為。
+
 **補什麼依通話狀態而定（end-node-no-reprompt）。** 建構時可注入 ``phase``，
 在判定空輪的當下查一次，回傳三態之一：
 - ``PHASE_CONVERSATION``（含未注入）：上述行為——補再提示，連續第二個空輪沉默。
@@ -53,6 +59,7 @@ from pipecat.frames.frames import (
     SystemFrame,
     TTSSpeakFrame,
     UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.utils.text.alnum_utils import has_alnum
@@ -71,7 +78,7 @@ class CallerBargeInFrame(SystemFrame):
     """來電者以非語音方式插話（按 0）的標記，送在 InterruptionFrame 之前。"""
 
 
-def _is_function_call(frame: Frame) -> bool:
+def is_function_call(frame: Frame) -> bool:
     # 工具參數全部解析失敗時，OpenAI 相容 service 仍推 function_calls=[] 的 Info frame，
     # 實際上什麼都不會執行——那一輪仍算空輪。
     if isinstance(frame, (FunctionCallsFromLLMInfoFrame, FunctionCallsStartedFrame)):
@@ -85,10 +92,13 @@ class EmptyLLMTurnFallbackProcessor(FrameProcessor):
         fallback_text: str = EMPTY_LLM_TURN_FALLBACK_TEXT,
         *,
         phase: Callable[[], str] | None = None,
+        quiet_in_user_turn: bool = False,
     ):
         super().__init__()
         self._fallback_text = fallback_text
         self._phase = phase
+        self._quiet_in_user_turn = quiet_in_user_turn
+        self._user_turn = False
         self._in_response = False
         self._called_function = False
         self._text = ""
@@ -96,6 +106,9 @@ class EmptyLLMTurnFallbackProcessor(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
+
+        if isinstance(frame, (UserStartedSpeakingFrame, UserStoppedSpeakingFrame)):
+            self._user_turn = isinstance(frame, UserStartedSpeakingFrame)
 
         if isinstance(frame, LLMFullResponseStartFrame):
             self._in_response = True
@@ -108,7 +121,7 @@ class EmptyLLMTurnFallbackProcessor(FrameProcessor):
             self._in_response = False
         elif self._in_response and isinstance(frame, LLMTextFrame):
             self._text += frame.text
-        elif self._in_response and _is_function_call(frame):
+        elif self._in_response and is_function_call(frame):
             self._called_function = True
 
         await self.push_frame(frame, direction)
@@ -124,6 +137,8 @@ class EmptyLLMTurnFallbackProcessor(FrameProcessor):
                 await self._say(END_NODE_FAREWELL_TEXT)
             elif phase == PHASE_ENDING:
                 logger.info("empty LLM turn after the call was ended: adding nothing")
+            elif self._quiet_in_user_turn and self._user_turn:
+                logger.info("empty LLM turn while the caller has the turn: no fallback")
             elif not self._fell_back_last_turn:
                 logger.info("empty LLM turn: asking the caller to repeat")
                 self._fell_back_last_turn = True
