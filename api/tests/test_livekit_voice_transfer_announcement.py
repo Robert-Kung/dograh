@@ -16,13 +16,19 @@ import numpy as np
 import pytest
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     InputDTMFFrame,
+    InterruptionFrame,
     TTSSpeakFrame,
     VADUserStartedSpeakingFrame,
 )
 
 from api.services.observability import call_events
-from api.services.pipecat.livekit_failure_exits import OUTPUT_DRAIN_SECONDS
+from api.services.pipecat.livekit_failure_exits import (
+    OUTPUT_DRAIN_SECONDS,
+    PlaybackTracker,
+)
 from api.services.workflow import pipecat_engine_custom_tools as custom_tools
 from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
 from api.tests.support.idle_pipeline import (
@@ -554,6 +560,24 @@ async def test_all_three_triggers_ask_for_the_dial_tone(
     await _transfer(call, _config(), meanwhile=meanwhile, reply=False)
 
     assert [sent.dialtone for sent in refer.calls] == [True, True, True]
+
+
+async def test_nothing_to_drain_after_an_interruption():
+    """An interruption takes back what was not heard yet: no drain wait."""
+    tracker = PlaybackTracker()
+    tracker.note_started(BotStartedSpeakingFrame())
+    tracker.note_output(InterruptionFrame())
+    tracker.note_stopped(BotStoppedSpeakingFrame())
+    before = time.monotonic()
+    assert await tracker.wait_drained(1.0)
+    assert time.monotonic() - before < 0.5
+
+    # The next speech has something to hear out again.
+    tracker.note_started(BotStartedSpeakingFrame())
+    tracker.note_stopped(BotStoppedSpeakingFrame())
+    before = time.monotonic()
+    assert await tracker.wait_drained(0.3)
+    assert time.monotonic() - before >= 0.29
 
 
 async def test_call_without_playback_tracking_keeps_queue_and_go(monkeypatch):
