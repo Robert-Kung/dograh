@@ -67,6 +67,7 @@ from pipecat.frames.frames import (
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     InterimTranscriptionFrame,
+    InterruptionFrame,
     LLMMessagesAppendFrame,
     TranscriptionFrame,
     UserStoppedSpeakingFrame,
@@ -759,7 +760,8 @@ class SafetynetWatchdog(BaseObserver):
     It also feeds the call's :class:`CallFailureState`: TTS errors mark TTS
     unavailable (also after firing — a prompt may be playing), the transport's
     bot-speaking frames and the caller's speech drive the bounded prompt
-    playback, and transcriptions reset the STT error count.
+    playback, transcriptions reset the STT error count, and what goes through
+    ``main_llm`` and leaves the transport tells which reply is still owed.
 
     The silence clock only runs while a reply is owed: it arms on
     ``UserStoppedSpeakingFrame`` / ``ClientConnectedFrame`` / an
@@ -786,10 +788,13 @@ class SafetynetWatchdog(BaseObserver):
         room_name: Optional[str] = None,
         workflow_run_id: Optional[int] = None,
         state: Optional[CallFailureState] = None,
+        main_llm=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self._on_fatal = on_fatal
+        # The LLM that talks to the caller, whose frames feed ``state.reply``.
+        self._main_llm = main_llm
         # LiveKitFailureExits hands over no state only for a realtime run.
         self.state = state if state is not None else CallFailureState(realtime=True)
         self._room_name = room_name
@@ -841,8 +846,12 @@ class SafetynetWatchdog(BaseObserver):
             return
 
         playback = self.state.playback
-        if isinstance(getattr(data, "source", None), BaseOutputTransport):
+        source = getattr(data, "source", None)
+        if isinstance(source, BaseOutputTransport):
             playback.note_output(frame)
+            self.state.reply.note_output(frame)
+        elif source is not None and source is self._main_llm:
+            self.state.reply.note_llm_out(frame)
         if isinstance(frame, BotStartedSpeakingFrame):
             playback.note_started(frame)
         elif isinstance(frame, BotSpeakingFrame):
@@ -870,6 +879,13 @@ class SafetynetWatchdog(BaseObserver):
             self._tool_calls.discard(frame.tool_call_id)
             if not self._tool_calls and self._reply_owed:
                 self._deadline = self._clock() + self._threshold
+
+    async def on_process_frame(self, data) -> None:
+        # Processing, not arrival: an AI first turn is queued straight into
+        # the LLM, and what an interruption clears from its queue never ran.
+        if self._main_llm is not None and data.processor is self._main_llm:
+            if self.state.reply.note_llm_in(data.frame):
+                await self._main_llm.queue_frame(InterruptionFrame())
 
     def _on_nonfatal_error(self, frame: ErrorFrame) -> None:
         source = classify_error_source(frame)
@@ -930,6 +946,10 @@ class SafetynetWatchdog(BaseObserver):
         )
 
     @property
+    def fired(self) -> bool:
+        return self._fired
+
+    @property
     def room_name(self) -> Optional[str]:
         return self._room_name
 
@@ -976,6 +996,11 @@ class SafetynetWatchdog(BaseObserver):
         """
         self.state.mark_tts_unavailable(why)
         self._fire("tts_error")
+
+    def report_replies_lost(self) -> None:
+        """Sounds without words cancelled one reply after another
+        (livekit_owed_reply): to the caller, the bot is silent."""
+        self._fire("bot_silence")
 
     def begin_idle_end(self) -> None:
         """An idle hangup (or closed-hours hang-up) starts: forget triggers dropped during an earlier
@@ -1085,6 +1110,7 @@ async def resolve_safetynet_watchdog(
         room_name=room_name,
         workflow_run_id=workflow_run.id,
         state=state,
+        main_llm=getattr(engine, "llm", None),
     )
     return watchdog
 

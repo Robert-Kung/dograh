@@ -19,6 +19,7 @@ import time
 import types
 from typing import Optional
 
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -54,17 +55,28 @@ from pipecat.turns.user_mute import (
     FunctionCallUserMuteStrategy,
     MuteUntilFirstBotCompleteUserMuteStrategy,
 )
-from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy
-from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
+from pipecat.turns.user_start import (
+    ExternalUserTurnStartStrategy,
+    TranscriptionUserTurnStartStrategy,
+    VADUserTurnStartStrategy,
+)
+from pipecat.turns.user_stop import (
+    ExternalUserTurnStopStrategy,
+    SpeechTimeoutUserTurnStopStrategy,
+)
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
 
 from api.enums import WorkflowRunMode
 from api.services.pipecat.empty_llm_turn_fallback import EmptyLLMTurnFallbackProcessor
 from api.services.pipecat.livekit_failure_exits import SafetynetLLMGate
+from api.services.pipecat.livekit_owed_reply import answer_again_after_empty_turns
 from api.services.pipecat.livekit_safetynet import LiveKitFailureExits
+from api.services.pipecat.pipeline_builder import build_pipeline
+from api.services.pipecat.run_pipeline import _resolve_user_turn_stop_timeout
 from api.services.workflow.pipecat_engine import PipecatEngine
 from api.services.workflow.workflow_graph import WorkflowGraph
+from api.tests.support.heard_caller import LoudnessVAD
 from pipecat.tests import MockLLMService, MockTTSService
 
 ROOM = "cs-_+886277001234_idle"
@@ -303,6 +315,46 @@ class _FrameTrace(BaseObserver):
             )
 
 
+class FrameProcessorPassthrough(FrameProcessor):
+    """Stands in for a processor that plays no part in the test."""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+
+def _production_user_params(engine, idle_timeout, stop_timeout, external_turns):
+    """The user aggregator's settings on a cascaded LIVEKIT call."""
+    if stop_timeout is None:
+        stop_timeout = _resolve_user_turn_stop_timeout(
+            {}, uses_external_turns=external_turns, livekit_call=True
+        )
+    if external_turns:
+        strategies = UserTurnStrategies(
+            start=[
+                VADUserTurnStartStrategy(),
+                ExternalUserTurnStartStrategy(enable_interruptions=True),
+            ],
+            stop=[ExternalUserTurnStopStrategy()],
+        )
+    else:
+        strategies = UserTurnStrategies(
+            start=[VADUserTurnStartStrategy(), TranscriptionUserTurnStartStrategy()],
+            stop=[SpeechTimeoutUserTurnStopStrategy()],
+        )
+    return LLMUserAggregatorParams(
+        user_turn_strategies=strategies,
+        user_mute_strategies=[
+            MuteUntilFirstBotCompleteUserMuteStrategy(),
+            FunctionCallUserMuteStrategy(),
+            CallbackUserMuteStrategy(should_mute_callback=engine.should_mute_user),
+        ],
+        user_turn_stop_timeout=stop_timeout,
+        user_idle_timeout=idle_timeout,
+        vad_analyzer=LoudnessVAD(params=VADParams(stop_secs=0.2, min_volume=0.0)),
+    )
+
+
 class IdleCall(types.SimpleNamespace):
     """The pieces of one harness call: engine, task, llm, tts, recording, ..."""
 
@@ -338,6 +390,9 @@ async def build_idle_call(
     upstream: Optional[list[FrameProcessor]] = None,
     function_call_mute: bool = False,
     transport=None,
+    stt: Optional[FrameProcessor] = None,
+    user_turn_stop_timeout: Optional[float] = None,
+    external_turns: bool = False,
 ) -> IdleCall:
     """Assemble the call the way ``_run_pipeline_impl`` does, around mocks.
 
@@ -352,6 +407,11 @@ async def build_idle_call(
     (``run_pipeline.py``).
     ``transport``: stands in for the ``MockTransport`` (its output must be a
     ``BaseOutputTransport``), e.g. ``livekit_playout.PlayoutTransport``.
+    ``stt``: with it the pipeline comes from the production ``build_pipeline``
+    and user turns are decided the production way, from the audio and the
+    transcripts this processor pushes (``heard_caller.HeardCaller``) — nobody
+    pushes turn boundaries. ``user_turn_stop_timeout`` (default: what a LIVEKIT
+    call gets) and ``external_turns`` (the STT decides) apply only then.
     """
     workflow_run = workflow_run if workflow_run is not None else livekit_run()
     livekit = workflow_run.mode == WorkflowRunMode.LIVEKIT.value
@@ -408,6 +468,10 @@ async def build_idle_call(
         ],
         user_idle_timeout=idle_timeout,
     )
+    if stt is not None:
+        user_params = _production_user_params(
+            engine, idle_timeout, user_turn_stop_timeout, external_turns
+        )
     aggregators = LLMContextAggregatorPair(
         context,
         assistant_params=LLMAssistantAggregatorParams(),
@@ -417,6 +481,9 @@ async def build_idle_call(
 
     failure_exits = LiveKitFailureExits(workflow_run, None, is_realtime=is_realtime)
     engine.set_failure_state(failure_exits.state)
+    answer_again_after_empty_turns(
+        failure_exits, engine, user_aggregator, external_turns=external_turns
+    )
     engine.set_transport_output(output)
 
     idle_handler = engine.create_user_idle_handler(failure_exits)
@@ -482,6 +549,20 @@ async def build_idle_call(
             assistant_aggregator,
         ]
     )
+    if stt is not None:
+        pipeline = build_pipeline(
+            transport,
+            stt,
+            _OutputTap(recording),  # in the audio buffer's place
+            llm,
+            tts,
+            user_aggregator,
+            assistant_aggregator,
+            FrameProcessorPassthrough(),
+            FrameProcessorPassthrough(),
+            failure_state=failure_exits.state,
+            empty_turn_phase=engine.empty_turn_phase,
+        )
     task = PipelineWorker(pipeline, params=PipelineParams(), enable_rtvi=False)
     engine.set_task(task)
     task.add_observer(_FrameTrace(recording))

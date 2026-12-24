@@ -5,6 +5,7 @@ from loguru import logger
 from api.services.pipecat.audio_config import AudioConfig
 from api.services.pipecat.empty_llm_turn_fallback import EmptyLLMTurnFallbackProcessor
 from api.services.pipecat.livekit_failure_exits import SafetynetLLMGate
+from api.services.pipecat.transcript_keeper import TranscriptKeeper
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -57,7 +58,9 @@ def build_pipeline(
             after transport input so it sees InputDTMFFrame before the LLM.
         failure_state: Optional CallFailureState (LiveKit). When provided,
             gates directly before and after the LLM stop it once the call is
-            being transferred.
+            being transferred, final transcripts are kept through interruptions
+            from the STT on, and the empty-turn fallback stays quiet while the
+            caller has the turn.
         empty_turn_phase: Optional engine query (``PipecatEngine.empty_turn_phase``)
             handed to the empty-turn fallback, so an empty turn at the end node
             gets a farewell instead of a re-prompt.
@@ -67,6 +70,8 @@ def build_pipeline(
     if press0_gate:
         processors.append(press0_gate)
     processors.append(stt)
+    if failure_state is not None:
+        processors.append(TranscriptKeeper())
 
     # Insert voicemail detector after STT if enabled
     # Note: We intentionally do NOT use voicemail_detector.gate() to allow TTS
@@ -81,7 +86,9 @@ def build_pipeline(
 
     # Continue with the rest of the pipeline
     post_llm = [
-        EmptyLLMTurnFallbackProcessor(phase=empty_turn_phase),
+        EmptyLLMTurnFallbackProcessor(
+            phase=empty_turn_phase, quiet_in_user_turn=failure_state is not None
+        ),
         pipeline_engine_callback_processor,
     ]
     if recording_router:

@@ -34,6 +34,7 @@ from typing import NamedTuple, Optional
 
 from loguru import logger
 
+from api.services.pipecat.livekit_owed_reply import OwedReply
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     CancelFrame,
@@ -378,6 +379,8 @@ class CallFailureState:
     ):
         self.stt_errors = SttErrorWindow()
         self.playback = PlaybackTracker(clock)
+        # The reply the caller is waiting for (livekit-silent-gaps D2).
+        self.reply = OwedReply()
         self.playback_start_timeout = playback_start_timeout
         self.playback_gap_timeout = playback_gap_timeout
         self.output_drain = output_drain
